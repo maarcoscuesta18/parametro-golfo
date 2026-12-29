@@ -18,7 +18,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.parallel import DistributedDataParallel
 from transformers import PreTrainedTokenizerFast
 
-from modeling_cauce_moe import CauceMoEConfig, CauceMoELM, tile_size
+from modeling_cauce_moe import CauceMoEConfig, CauceMoELM
 from optim import NorMuonV5MoE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,16 +74,13 @@ def budget(model, opt, batch=40, micro=None):
     c = model.config
     n_total, n_active = param_counts(model)
     _, steps, _ = plan(batch, opt.world)
-    micro = microbatch(batch, opt.world, micro)
+    microbatch(batch, opt.world, micro)
     tokens = batch * T * steps
     ptr_total = c.pointer_heads * c.pointer_dim
     d, layers = c.hidden_size, c.num_hidden_layers
     router = d * c.num_experts * layers
     pointer = d * (3 * ptr_total + c.pointer_heads + 1)
     lookup = model.tokens.weight.numel() + (model.pairs.weight.numel() if c.pairs else 0)
-    assignments = micro * T * c.top_k
-    tile = tile_size(assignments, c.num_experts)
-    padding = (assignments + c.num_experts * (tile - 1)) // tile * tile - assignments
     ns, scalar = opt.costs()
     adam = sum(p.numel() for group in opt.adam.param_groups for p in group["params"])
     # Cotas por canal, activación, puntuación de atención, experto y logit (ida y vuelta).
@@ -96,7 +93,6 @@ def budget(model, opt, batch=40, micro=None):
         puntero=6 * (pointer + T * ptr_total) * tokens,
         atencion=6 * (T + 1) * d * layers * tokens,
         flash_recomputacion=(T + 1) * d * layers * tokens,
-        relleno_expertos=12 * d * c.expert_size * layers * padding * (tokens // (micro * T)),
         escalares_modelo=allowance * tokens,
         normuon_ns=ns * steps,
         normuon_escalares=scalar * steps,
@@ -123,7 +119,8 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
         capas=c.num_hidden_layers, ancho=c.hidden_size, cabezas=c.num_attention_heads, kv_cabezas=c.num_key_value_heads,
         xsa=c.xsa, gated=c.gated, value_residual=c.value_residual, unet_skips=c.unet_skips,
         shared_size=c.shared_size, num_experts=c.num_experts, top_k=c.top_k, expert_size=c.expert_size,
-        pointer_heads=c.pointer_heads, pointer_dim=c.pointer_dim, pairs=c.pairs, router_gamma=gamma,
+        pointer_heads=c.pointer_heads, pointer_dim=c.pointer_dim, pairs=c.pairs,
+        aux_loss_coef=c.aux_loss_coef, router_gamma=gamma,
         optimizador="normuon-v5-adamw", lr_muon=opt.lr_muon, wd_muon=opt.wd_muon,
         ns_trunk=opt.ns_trunk, ns_experts=opt.ns_experts, strength=opt.strength,
         beta2=opt.beta2, adapt=opt.adapt, grad_stats=opt.grad_stats, refine=opt.refine, grupo_qk=opt.qk_group,
@@ -193,18 +190,21 @@ def export(out, name, net, tok, ema):
     print("checkpoint", name, flush=True)
 
 
-def backward_step(forward, batch, micro, rank, world, device, bf16):
+def backward_step(forward, batch, micro, rank, world, device, bf16, aux_coef):
     chunks = batch[rank::world].split(micro)
-    loss = torch.zeros((), device=device)
+    losses = torch.zeros(2, device=device)
     for j, chunk in enumerate(chunks):
         xy = chunk.to(device, dtype=torch.long, non_blocking=True)
         defer = world > 1 and j + 1 < len(chunks)
         with forward.no_sync() if defer else contextlib.nullcontext():
             with torch.autocast(device.type, torch.bfloat16, enabled=bf16):
-                part = forward(xy[:, :-1], targets=xy[:, 1:]) * (len(chunk) / len(batch))
-            (part * world).backward()
-        loss += part.detach()
-    return loss
+                result = forward(xy[:, :-1], targets=xy[:, 1:], return_aux=aux_coef > 0)
+                nll, aux = result if aux_coef else (result, result.new_zeros(()))
+            scale = len(chunk) / len(batch)
+            total = nll + aux_coef * aux
+            (total * scale * world).backward()
+        losses.add_(torch.stack((nll.detach(), aux.detach())), alpha=scale)
+    return losses
 
 
 def sync_router(net, world, gamma, log):
@@ -214,8 +214,8 @@ def sync_router(net, world, gamma, log):
     return net.update_router_bias(gamma, log=log)
 
 
-def train(out, *, seed=101, batch_size=40, micro=None, stop=None, compile_attn=True, gamma=1e-3,
-          model_cfg=None, opt_cfg=None, plan_only=False, resume_every=500, tmp_dir=None):
+def train(out, *, seed=101, batch_size=40, micro=None, stop=None, compile_attn=True, gamma=0.01,
+          model_cfg=None, opt_cfg=None, plan_only=False, resume_every=1250, tmp_dir=None):
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
     _, steps, cuts = plan(batch_size, world)
@@ -303,8 +303,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             save = step % resume_every == 0 or step in cuts or step == stop
             logging = step <= 3 or step % 25 == 0 or save
             net.zero_grad(set_to_none=True)
-            loss = backward_step(forward, data[i * batch_size:step * batch_size], cfg["micro"],
-                                 rank, world, device, bf16)
+            losses = backward_step(forward, data[i * batch_size:step * batch_size], cfg["micro"],
+                                   rank, world, device, bf16, cfg["aux_loss_coef"])
             grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=logging)
             lr = opt.step(i, steps)
             gamma = cfg["router_gamma"] if step <= steps * 9 // 10 else 0.
@@ -314,17 +314,18 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             if logging:
                 peak = torch.tensor(torch.cuda.max_memory_allocated(), device=device)
                 if world > 1:
-                    dist.all_reduce(loss)
+                    dist.all_reduce(losses)
                     dist.all_reduce(peak, op=dist.ReduceOp.MAX)
                 if main_rank:
                     torch.cuda.synchronize()
                     elapsed = time.monotonic() - t0
-                    rec = dict(paso=step, tokens=step * batch_size * T, perdida=loss.item(),
+                    nll, aux = losses.tolist()
+                    rec = dict(paso=step, tokens=step * batch_size * T, perdida=nll, perdida_aux=aux,
                                grad=grad.item(), lr=lr, segundos=elapsed, vram_gib=peak.item() / 2**30,
-                               carga_min=round(stats[0], 3), carga_max=round(stats[1], 3))
-                    line = json.dumps(rec, allow_nan=False)
-                    print(line, file=stream)
-                    print(line, flush=True)
+                               **stats)
+                    print(json.dumps(rec, allow_nan=False), file=stream)
+                    del rec["asignaciones_por_capa"]
+                    print(json.dumps(rec, allow_nan=False), flush=True)
             if save:
                 if main_rank:
                     name = f"ck_{cuts[step]:03d}" if step in cuts else None
@@ -366,19 +367,21 @@ def main(argv=None):
     ap.add_argument("--strength", type=float, default=0.25)
     ap.add_argument("--beta2", type=float)
     ap.add_argument("--adapt", type=float, default=0.05)
-    ap.add_argument("--router-gamma", type=float, default=1e-3)
+    ap.add_argument("--router-gamma", type=float, default=0.01)
+    ap.add_argument("--aux-loss", type=float, default=0.01)
     ap.add_argument("--sin-compilar", action="store_true")
     ap.add_argument("--plan", action="store_true")
     ap.add_argument("--salida", type=Path)
     ap.add_argument("--refine", type=int, choices=(0, 1), default=0)
     ap.add_argument("--max-ratio", type=float, default=0.)
-    ap.add_argument("--resume-every", type=int, default=500)
+    ap.add_argument("--resume-every", type=int, default=1250)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
     model_cfg = dict(
         num_experts=args.num_experts, top_k=args.top_k, expert_size=args.expert_size,
         shared_size=args.shared_size, num_key_value_heads=args.kv_heads,
         pointer_heads=args.pointer_heads, pointer_dim=args.pointer_dim,
+        aux_loss_coef=args.aux_loss,
     )
     opt_cfg = dict(
         lr_muon=args.lr_muon, wd_muon=args.wd_muon, ns_trunk=args.ns_trunk,
@@ -386,7 +389,7 @@ def main(argv=None):
         refine=bool(args.refine), max_ratio=args.max_ratio,
     )
     return train(
-        args.salida or ROOT / f"resultados/cauce-moe-v5/s{args.semilla}",
+        args.salida or ROOT / f"resultados/cauce-moe-v5-bal/s{args.semilla}",
         seed=args.semilla, batch_size=args.lote, micro=args.micro, stop=args.hasta,
         compile_attn=not args.sin_compilar, gamma=args.router_gamma,
         model_cfg=model_cfg, opt_cfg=opt_cfg, plan_only=args.plan,

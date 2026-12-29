@@ -14,7 +14,7 @@ class CauceMoEConfig(PretrainedConfig):
             vocab_size=16384, hidden_size=768, num_hidden_layers=12,
             num_attention_heads=12, num_key_value_heads=4, head_dim=64,
             shared_size=768, num_experts=16, top_k=2, expert_size=576,
-            pointer_heads=4, pointer_dim=32, pairs=65536,
+            pointer_heads=4, pointer_dim=32, pairs=65536, aux_loss_coef=0.01,
             xsa=True, gated=True, value_residual=True, unet_skips=True,
             max_position_embeddings=1000, bos_token_id=0, eos_token_id=1,
             use_cache=False, tie_word_embeddings=False,
@@ -26,6 +26,8 @@ class CauceMoEConfig(PretrainedConfig):
                 raise ValueError(f"{name} debe ser un entero positivo")
         if type(self.pairs) is not int or self.pairs < 0:
             raise ValueError("pairs debe ser un entero no negativo (0 desactiva la tabla)")
+        if type(self.aux_loss_coef) not in (int, float) or not 0 <= self.aux_loss_coef < float("inf"):
+            raise ValueError("aux_loss_coef debe ser finito y no negativo")
         if self.top_k > self.num_experts:
             raise ValueError("top_k no puede superar num_experts")
         if self.hidden_size != self.num_attention_heads * self.head_dim or self.head_dim % 2:
@@ -43,50 +45,19 @@ def rotate(x, cos, sin):
     return torch.cat((a * cos - b * sin, b * cos + a * sin), -1)
 
 
-def tile_size(assignments, experts):
-    # Como máximo ~1/16 de relleno en el modelo por defecto.
-    size = min(128, max(1, assignments // (16 * experts)))
-    return size - size % 8 if size >= 8 else size
-
-
-class TileLinear(torch.autograd.Function):
-    """GEMM por bloques sin guardar una copia de los pesos por bloque hasta backward."""
-
-    @staticmethod
-    def forward(ctx, x, weights, owners):
-        ctx.save_for_backward(x, weights, owners)
-        return torch.bmm(x, weights.to(x.dtype).index_select(0, owners).mT)
-
-    @staticmethod
-    def backward(ctx, dy):
-        x, weights, owners = ctx.saved_tensors
-        dy_c = dy.to(x.dtype)
-        w_c = weights.to(x.dtype)
-        dx = torch.bmm(dy_c, w_c.index_select(0, owners))
-        dw_dtype = torch.promote_types(weights.dtype, torch.float32)
-        dw = torch.zeros(weights.shape, device=weights.device, dtype=dw_dtype)
-        dw.index_add_(0, owners, torch.bmm(dy_c.mT, x).to(dw_dtype))
-        return dx.to(dy.dtype), dw.to(weights.dtype), None
-
-
-def tiled_experts(x, experts, counts, up, down):
-    """Agrupa filas ya ordenadas en bloques de tamaño fijo, también en CUDA sin grouped_mm."""
-    n = len(x)
-    tile = tile_size(n, len(counts))
-    blocks = (n + len(counts) * (tile - 1)) // tile
-    pad = (-counts) % tile
-    ends = (counts + pad).cumsum(0)
-    owners = torch.searchsorted(ends, torch.arange(blocks, device=x.device) * tile, right=True)
-    owners.clamp_max_(len(counts) - 1)
-    slots = torch.arange(n, device=x.device) + (pad.cumsum(0) - pad).index_select(0, experts)
-    padded = x.new_zeros(blocks * tile, x.size(1)).index_copy_(0, slots, x)
-    h = TileLinear.apply(padded.view(blocks, tile, -1), up, owners)
-    y = TileLinear.apply(F.relu(h).square(), down, owners)
-    return y.flatten(0, 1).index_select(0, slots)
+def dispatch_experts(rows, counts, up, down):
+    """Ejecuta cada experto activo con F.linear directo, sin duplicar pesos en HBM ni relleno."""
+    # Una lectura de tamaños por capa. unbind permite acumular los gradientes de cada pila una vez.
+    pieces = [
+        F.linear(F.relu(F.linear(r, u)).square(), d)
+        for r, u, d in zip(rows.split(counts.tolist()), up.unbind(0), down.unbind(0))
+        if len(r)
+    ]
+    return torch.cat(pieces, dim=0)
 
 
 class SparseMoE(nn.Module):
-    """Un experto compartido denso + E expertos finos ReLU² con enrutamiento sigmoide sin pérdida auxiliar."""
+    """Un experto compartido denso + E expertos finos ReLU² con enrutamiento sigmoide balanceado."""
 
     def __init__(self, c):
         super().__init__()
@@ -103,15 +74,17 @@ class SparseMoE(nn.Module):
 
     def route(self, z):
         with torch.amp.autocast(device_type=z.device.type, enabled=False):
-            scores = F.linear(z.float(), self.router.weight.float()).sigmoid()
-            idx = (scores + self.router_bias.float()).topk(self.top_k, dim=-1).indices
+            logits = F.linear(z.float(), self.router.weight.float())
+            scores = logits.sigmoid()
+            idx = (logits + self.router_bias.float()).topk(self.top_k, dim=-1).indices
             weights = scores.gather(-1, idx)
-            return idx, weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            return idx, weights, logits
 
-    def forward(self, z):
+    def forward(self, z, aux_losses=None):
         out = self.shared_down(F.relu(self.shared_up(z)).square())
         x = z.flatten(0, 1)
-        idx, weights = self.route(x)
+        idx, weights, logits = self.route(x)
         flat = idx.flatten()
         # bincount de tamaño fijo en CUDA: torch.bincount sincroniza para averiguar el máximo.
         if flat.is_cuda:
@@ -120,15 +93,16 @@ class SparseMoE(nn.Module):
             counts = torch.bincount(flat, minlength=self.num_experts)
         if self.training and torch.is_grad_enabled():
             self._load_counts.add_(counts)
+        if aux_losses is not None:
+            with torch.amp.autocast(device_type=z.device.type, enabled=False):
+                probs = logits.softmax(dim=-1).mean(dim=0)
+                frac = counts.float() / flat.numel()
+                aux_losses.append(self.num_experts * (frac * probs).sum())
 
-        experts, order = flat.sort()
+        _, order = flat.sort()
         tokens = order // self.top_k
         rows = x.index_select(0, tokens)
-        if x.is_cuda:
-            y = tiled_experts(rows, experts, counts, self.w_up, self.w_down)
-        else:
-            groups = zip(rows.split(counts.tolist()), self.w_up.unbind(0), self.w_down.unbind(0))
-            y = torch.cat([F.linear(F.relu(F.linear(r, u)).square(), d) for r, u, d in groups])
+        y = dispatch_experts(rows, counts, self.w_up, self.w_down)
         w = weights.flatten().index_select(0, order).to(y.dtype)
         routed = torch.zeros_like(x).index_add_(0, tokens, (y * w[:, None]).to(x.dtype))
         return out + routed.view_as(z)
@@ -185,9 +159,9 @@ class Block(nn.Module):
         x = x + self.proj(a.reshape(b, t, d))
         return x, v0
 
-    def forward(self, x, start, v0, skip, cos, sin):
+    def forward(self, x, start, v0, skip, cos, sin, aux_losses=None):
         x, v0 = self.attn_sublayer(x, start, v0, skip, cos, sin)
-        return x + self.moe(norm(x)), v0
+        return x + self.moe(norm(x), aux_losses), v0
 
 
 class CauceMoELM(PreTrainedModel):
@@ -234,23 +208,25 @@ class CauceMoELM(PreTrainedModel):
         return self.head
 
     @torch.no_grad()
-    def update_router_bias(self, gamma=1e-3, *, log=False):
-        """Balanceo sin pérdida auxiliar (DeepSeek-V3) usando las cuentas acumuladas del paso."""
-        stats = []
-        for layer in self.layers:
-            counts = layer.moe._load_counts
-            avg = counts.mean()
+    def update_router_bias(self, gamma=0.01, *, log=False):
+        """Ajusta el sesgo con los recuentos del paso completo, sumados entre réplicas."""
+        counts = torch.stack([layer.moe._load_counts for layer in self.layers])
+        avg = counts.mean(dim=1, keepdim=True)
+        if gamma:
+            changes = (avg - counts).sign()
+        for i, layer in enumerate(self.layers):
             if gamma:
-                layer.moe.router_bias.add_((avg - counts).sign(), alpha=gamma)
-            if log:
-                stats.append(counts / avg.clamp_min(1e-12))
-            counts.zero_()
-        if not stats:
+                layer.moe.router_bias.add_(changes[i], alpha=gamma)
+            layer.moe._load_counts.zero_()
+        if not log:
             return None
-        loads = torch.stack(stats)
-        return loads.min().item(), loads.max().item()
+        counts = counts.cpu()
+        loads = counts / counts.mean(dim=1, keepdim=True).clamp_min(1e-12)
+        return dict(carga_min=round(loads.min().item(), 3), carga_max=round(loads.max().item(), 3),
+                    activos_por_capa=counts.count_nonzero(dim=1).tolist(),
+                    asignaciones_por_capa=counts.int().tolist())
 
-    def distributions(self, ids):
+    def distributions(self, ids, aux_losses=None):
         b, t = ids.shape
         pos = torch.arange(t, device=ids.device)
         half = self.config.head_dim // 2
@@ -276,7 +252,7 @@ class CauceMoELM(PreTrainedModel):
             if self.config.unet_skips and 0 < i < half_layers:
                 skips.append(x)
             skip = skips.pop() if layer.unet is not None else None
-            x, v0 = layer(x, start, v0, skip, cos, sin)
+            x, v0 = layer(x, start, v0, skip, cos, sin, aux_losses)
         x = norm(x)
 
         # Puntero causal multicabeza sobre el documento actual
@@ -293,15 +269,19 @@ class CauceMoELM(PreTrainedModel):
         copy = (copy_heads * mix.transpose(1, 2).unsqueeze(-1)).sum(dim=1)
         return self.head(x), copy, self.gate(x).squeeze(-1).float() - 2.0
 
-    def objective(self, ids, y):
-        logits, copy, gate = self.distributions(ids)
+    def objective(self, ids, y, return_aux=False):
+        aux_losses = [] if return_aux and self.training else None
+        logits, copy, gate = self.distributions(ids, aux_losses)
         ce = F.cross_entropy(logits.flatten(0, 1).float(), y.flatten(), reduction="none").view_as(y)
         match = (copy * (ids[:, None, :] == y[:, :, None])).sum(-1)
-        return -torch.logaddexp(F.logsigmoid(-gate) - ce, F.logsigmoid(gate) + match.clamp_min(1e-30).log()).mean()
+        nll = -torch.logaddexp(F.logsigmoid(-gate) - ce, F.logsigmoid(gate) + match.clamp_min(1e-30).log()).mean()
+        if return_aux:
+            return nll, torch.stack(aux_losses).mean() if aux_losses else nll.new_zeros(())
+        return nll
 
-    def forward(self, input_ids, attention_mask=None, labels=None, targets=None, **kwargs):
+    def forward(self, input_ids, attention_mask=None, labels=None, targets=None, return_aux=False, **kwargs):
         if targets is not None:
-            return self.objective(input_ids, targets)
+            return self.objective(input_ids, targets, return_aux)
         if attention_mask is not None and not attention_mask[:, 0].all():
             raise ValueError("Se requiere relleno a la derecha")
         logits, copy, gate = self.distributions(input_ids)

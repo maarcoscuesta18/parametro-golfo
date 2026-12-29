@@ -110,7 +110,7 @@ class NorMuonV5MoE:
                 elif name == "pairs.weight":
                     rates = (.006, .08)
                 elif name.endswith("moe.router.weight"):
-                    rates = (.003, .0)
+                    rates = (.001, .01)
                 elif p.ndim == 2:
                     rates = (.0014, .1)
                 else:

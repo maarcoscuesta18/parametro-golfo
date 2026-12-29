@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 from transformers import AutoModelForCausalLM
 
-from modeling_cauce_moe import CauceMoEConfig, CauceMoELM, tiled_experts
+from modeling_cauce_moe import CauceMoEConfig, CauceMoELM, dispatch_experts
 from optim import NorMuonV5MoE, distributed_ns, orthogonalize
 from train import (T, backward_step, budget, main, microbatch, param_counts, plan,
                    prepare_output, save_resume, sync_router, trim_log)
@@ -30,9 +30,9 @@ def ddp_worker(rank, store, cfg, batch):
         ddp = DistributedDataParallel(net, broadcast_buffers=False)
         ref = copy.deepcopy(net)
         device = torch.device("cpu")
-        loss = backward_step(ddp, batch, 1, rank, 2, device, False)
+        loss = backward_step(ddp, batch, 1, rank, 2, device, False, cfg.aux_loss_coef)
         dist.all_reduce(loss)
-        expected = backward_step(ref, batch, 1, 0, 1, device, False)
+        expected = backward_step(ref, batch, 1, 0, 1, device, False, cfg.aux_loss_coef)
         torch.testing.assert_close(loss, expected)
         for p, q in zip(net.parameters(), ref.parameters()):
             torch.testing.assert_close(p.grad, q.grad, atol=1e-6, rtol=1e-4)
@@ -138,6 +138,7 @@ class CauceMoETests(unittest.TestCase):
                  "ns-trunk": [0], "ns-experts": [-1], "strength": [-1, 1.1], "adapt": [2],
                  "beta2": [-.01, 1], "max-ratio": [1.01], "lr-muon": [0, "nan"],
                  "wd-muon": [-1], "router-gamma": ["inf"], "resume-every": [0],
+                 "aux-loss": [-.1, "nan", "inf"],
                  "num-experts": [0], "top-k": [0, 17], "expert-size": [-1], "shared-size": [0],
                  "kv-heads": [0, 5], "pointer-dim": [0], "pointer-heads": [-1]}
         with patch.dict(os.environ, WORLD_SIZE="1"), patch("train.budget", side_effect=AssertionError):
@@ -175,23 +176,74 @@ class CauceMoETests(unittest.TestCase):
         z = torch.randn(128, self.cfg.hidden_size)
         expected = moe.route(z)
         with torch.autocast("cpu", torch.bfloat16):
-            idx, weights = moe.route(z)
+            idx, weights, logits = moe.route(z)
         self.assertEqual(weights.dtype, torch.float32)
-        torch.testing.assert_close((idx, weights), expected, atol=0, rtol=0)
+        self.assertEqual(logits.dtype, torch.float32)
+        torch.testing.assert_close((idx, weights, logits), expected, atol=0, rtol=0)
 
-    def test_tiled_expert_gradients(self):
+    def test_expert_dispatch_gradients(self):
         counts = torch.tensor([1, 0, 79, 159])
-        experts = torch.arange(4).repeat_interleave(counts)
         x, up, down = [torch.randn(*shape, dtype=torch.float64, requires_grad=True)
                        for shape in ((239, 8), (4, 6, 8), (4, 8, 6))]
-        expected = torch.cat([F.linear(F.relu(F.linear(r, u)).square(), d)
-                              for r, u, d in zip(x.split(counts.tolist()), up.unbind(), down.unbind())])
-        result = tiled_experts(x, experts, counts, up, down)
+        owners = torch.arange(4).repeat_interleave(counts)
+        h = torch.bmm(up[owners], x.unsqueeze(-1))
+        expected = torch.bmm(down[owners], F.relu(h).square()).squeeze(-1)
+        result = dispatch_experts(x, counts, up, down)
         torch.testing.assert_close(result, expected, rtol=1e-12, atol=1e-12)
         dy = torch.randn_like(result)
         actual = torch.autograd.grad(result, (x, up, down), dy)
         reference = torch.autograd.grad(expected, (x, up, down), dy)
         torch.testing.assert_close(actual, reference, rtol=1e-11, atol=1e-11)
+
+    def test_aux_gradient_and_router_counts(self):
+        moe = self.model.layers[0].moe
+        z = torch.ones(1, 8, self.cfg.hidden_size)
+        with torch.no_grad():
+            moe.router.weight.zero_()
+            moe.router.weight[:, 0] = torch.tensor([2., 1., 0., -1.])
+        losses = []
+        moe(z, losses)
+        grad, = torch.autograd.grad(losses[0], moe.router.weight)
+        self.assertTrue((grad[:2] > 0).all())
+        self.assertTrue((grad[2:] < 0).all())
+        stats = self.model.update_router_bias(log=True)
+        self.assertEqual(stats["asignaciones_por_capa"][0], [8, 8, 0, 0])
+        self.assertEqual(stats["activos_por_capa"][0], 2)
+        self.assertEqual(stats["carga_max"], 2.)
+        torch.testing.assert_close(moe.router_bias, torch.tensor([-.01, -.01, .01, .01]))
+        self.assertFalse(moe._load_counts.any())
+
+    def test_aux_objective_does_not_change_nll(self):
+        for coef in (0., .01):
+            with self.subTest(coef=coef):
+                net = copy.deepcopy(self.model)
+                expected, aux = net(self.ids[:, :-1], targets=self.ids[:, 1:], return_aux=True)
+                (expected + coef * aux).backward()
+                self.model.zero_grad(set_to_none=True)
+                losses = backward_step(self.model, self.ids, 2, 0, 1, torch.device("cpu"), False, coef)
+                torch.testing.assert_close(losses[0], expected)
+                torch.testing.assert_close(losses[1], aux if coef else torch.zeros(()))
+                for p, q in zip(self.model.parameters(), net.parameters()):
+                    torch.testing.assert_close(p.grad, q.grad)
+        self.model.eval()
+        nll, aux = self.model(self.ids[:, :-1], targets=self.ids[:, 1:], return_aux=True)
+        self.assertEqual(aux.item(), 0.)
+        torch.testing.assert_close(nll, expected)
+
+    def test_router_stays_balanced(self):
+        net = copy.deepcopy(self.model)
+        opt = NorMuonV5MoE(net, batch=40, seed=101)
+        ids = torch.randint(0, self.cfg.vocab_size, (8, 33))
+        stats = None
+        for step in range(25):
+            net.zero_grad(set_to_none=True)
+            nll, aux = net(ids[:, :-1], targets=ids[:, 1:], return_aux=True)
+            (nll + 0.01 * aux).backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            opt.step(step, 12500)
+            stats = net.update_router_bias(0.01, log=True)
+        self.assertGreater(stats["carga_min"], 0.4)
+        self.assertLess(stats["carga_max"], 2.0)
 
     def test_unet_endpoints(self):
         for layers in (1, 2, 3, 4, 5, 6):
@@ -206,14 +258,14 @@ class CauceMoETests(unittest.TestCase):
     def test_ddp_accumulation(self):
         batch = torch.cat([self.ids, self.ids.flip(1)])
         device = torch.device("cpu")
-        ref_loss = backward_step(self.model, batch, 1, 0, 1, device, False)
+        ref_loss = backward_step(self.model, batch, 1, 0, 1, device, False, self.cfg.aux_loss_coef)
         replicas, losses = [], []
         for rank in range(2):
             net = copy.deepcopy(self.model)
             net.zero_grad()
             net.update_router_bias(0.)
             net.no_sync = Mock(side_effect=contextlib.nullcontext)
-            losses.append(backward_step(net, batch, 1, rank, 2, device, False))
+            losses.append(backward_step(net, batch, 1, rank, 2, device, False, self.cfg.aux_loss_coef))
             net.no_sync.assert_called_once()
             replicas.append(net)
         torch.testing.assert_close(sum(losses), ref_loss)
@@ -312,12 +364,29 @@ class CauceMoETests(unittest.TestCase):
     def test_bf16_autocast_backward(self):
         opt = NorMuonV5MoE(self.model, batch=40)
         self.model.zero_grad(set_to_none=True)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            loss = self.model.objective(self.ids[:, :-1], self.ids[:, 1:])
-        loss.backward()
+        losses = backward_step(self.model, self.ids, 1, 0, 1, torch.device("cpu"), True, .01)
+        self.assertTrue(losses.isfinite().all())
         self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in self.model.parameters()))
         opt.step(0, 12500)
         self.assertTrue(all(p.isfinite().all() for p in self.model.parameters()))
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False),
+                         "Se necesita CUDA con BF16 nativo")
+    def test_cuda_bf16_experts(self):
+        # Formas de Colab, con una partición vacía y tamaños no alineados.
+        counts = torch.tensor([0, 1, 7499] + [2500] * 13, device="cuda")
+        x = torch.randn(40000, 768, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        up = torch.empty(16, 576, 768, device="cuda").normal_(std=.02).requires_grad_()
+        down = torch.empty(16, 768, 576, device="cuda").normal_(std=.02).requires_grad_()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y = dispatch_experts(x, counts, up, down)
+        self.assertEqual(y.dtype, torch.bfloat16)
+        y.float().square().mean().backward()
+        for p in (x, up, down):
+            self.assertTrue(p.grad.isfinite().all())
+        for p in (up, down):
+            self.assertFalse(p.grad[0].any())
+            self.assertTrue(p.grad[1:].any())
 
 
 if __name__ == "__main__":
