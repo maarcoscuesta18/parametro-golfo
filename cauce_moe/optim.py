@@ -1,5 +1,8 @@
-"""100% NorMuon V5 vectorizado para tronco + todos los expertos MoE, con AdamW auxiliar."""
+"""NorMuon V5 vectorizado para tronco y expertos MoE, con AdamW auxiliar."""
+import math
+
 import torch
+import torch.distributed as dist
 
 
 def orthogonalize(update, steps, refine=False):
@@ -25,13 +28,31 @@ def _ns_flops(m, n, steps):
     return 2 * steps * (a**2) * (2 * b + a)
 
 
-def _normuon_scale(update, grad, var, *, beta2, strength, grad_stats, columns):
+def distributed_ns(x, steps, refine, world):
+    """Reparte matrices completas. El relleno solo se usa para la comunicación."""
+    if world == 1:
+        return orthogonalize(x, steps, refine)
+    size = (len(x) + world - 1) // world
+    start = dist.get_rank() * size
+    part = x[start:start + size]
+    send = x.new_zeros(size, *x.shape[1:])
+    if len(part):
+        send[:len(part)] = orthogonalize(part, steps, refine)
+    result = x.new_empty(world * size, *x.shape[1:])
+    dist.all_gather_into_tensor(result, send)
+    return result[:len(x)]
+
+
+def _normuon_scale(update, grad, var, *, beta2, strength, grad_stats, columns, active, limit):
     """NorMuon V5: normaliza a lo largo del eje corto con suelo relativo 1e-4 y restaura la norma de Frobenius."""
     if columns:
         update, grad, var = update.mT, grad.mT, var.mT
     source = grad if grad_stats else update
-    var.lerp_(source.square().mean(dim=-1, keepdim=True), 1.0 - beta2)
+    rate = 1.0 - beta2
+    var.lerp_(source.square().mean(dim=-1, keepdim=True), rate if active is None else active * rate)
     target = torch.linalg.vector_norm(update, dim=(-2, -1), keepdim=True)
+    if limit is not None:
+        target = torch.where(limit > 0, target.minimum(limit), target)
     if strength > 0:
         floor = var.mean(dim=-2, keepdim=True) * 1e-4
         denom = var.maximum(floor).clamp_min_(1e-30).pow_(0.5 * strength)
@@ -40,14 +61,24 @@ def _normuon_scale(update, grad, var, *, beta2, strength, grad_stats, columns):
 
 
 class NorMuonV5MoE:
-    """Aplica NorMuon V5 al 100% de las matrices 2D del tronco y a todos los expertos MoE."""
+    """Aplica NorMuon V5 a las proyecciones de atención y a los MLP de cada bloque."""
 
-    def __init__(self, model, batch=25, *, lr_muon=0.010, wd_muon=0.02, ns_trunk=5, ns_experts=3,
+    def __init__(self, model, batch=40, *, lr_muon=0.010, wd_muon=0.02, ns_trunk=5, ns_experts=3,
                  strength=0.25, beta2=None, adapt=0.05, grad_stats=True, refine=False,
-                 qk_group=None, seed=101):
+                 qk_group=None, seed=101, max_ratio=0., world=1):
+        if any(type(x) is not int or x < 1 for x in (batch, ns_trunk, ns_experts, world)) or batch % world:
+            raise ValueError("Lote, número de procesos o iteraciones Newton–Schulz inválidos")
+        if not all(0 <= x <= 1 for x in (strength, adapt, max_ratio)):
+            raise ValueError("strength, adapt y max_ratio deben estar en [0, 1]")
+        if beta2 is not None and not 0 <= beta2 < 1:
+            raise ValueError("beta2 debe estar en [0, 1)")
+        if not 0 < lr_muon < math.inf or not 0 <= wd_muon < math.inf:
+            raise ValueError("LR o decaimiento inválido")
+        self.world = world
+        self.max_ratio = max_ratio
         c = model.config
         self.heads = c.num_attention_heads
-        self.qk_group = self.heads // 2 if qk_group is None else int(qk_group)
+        self.qk_group = math.gcd(self.heads, max(1, self.heads // 2)) if qk_group is None else qk_group
         if self.qk_group <= 0 or self.heads % self.qk_group:
             raise ValueError("--grupo-qk debe dividir num_attention_heads")
         self.lr_muon = float(lr_muon)
@@ -100,20 +131,23 @@ class NorMuonV5MoE:
             vshape = (total_b, 1, n) if columns else (total_b, m, 1)
             self.variances.append(ps[0].new_zeros(vshape))
 
-    def flops(self):
-        total = 0
+    def costs(self):
+        ns = scalar = 0
         for (kind, (m, n), e), ps in self.groups.items():
             count = len(ps) * e
             steps = self.ns_experts if kind == "expert" else self.ns_trunk
             if kind == "q_proj":
                 n_groups = self.heads // self.qk_group
                 group_rows = self.qk_group * (n // self.heads)
-                total += count * n_groups * _ns_flops(group_rows, n, steps)
+                ns += count * n_groups * _ns_flops(group_rows, n, steps)
             else:
-                total += count * _ns_flops(m, n, steps)
-            # Coseno adaptativo, varianza de 1 eje, escalado NorMuon V5 y restauración de norma.
-            total += 15 * count * m * n
-        return total
+                ns += count * _ns_flops(m, n, steps)
+            # NS se reparte. Cada réplica calcula momento, máscaras, varianza, normas y paso.
+            scalar += (8 + 6 * steps + 64 * self.world) * count * m * n
+        return ns, scalar
+
+    def flops(self):
+        return sum(self.costs())
 
     def state_dict(self):
         return {
@@ -168,25 +202,35 @@ class NorMuonV5MoE:
             if kind == "q_proj":
                 hd = n // self.heads
                 n_groups = self.heads // self.qk_group
-                orders = torch.stack([torch.randperm(self.heads, generator=rng) for _ in range(count)]).to(grad.device)
+                orders = torch.stack([torch.randperm(self.heads, generator=rng) for _ in range(count)])
+                orders = orders.to(grad.device, non_blocking=True)
                 q = direction.view(count, self.heads, hd, n)
                 idx = orders[:, :, None, None].expand(count, self.heads, hd, n)
                 groups = q.gather(1, idx).reshape(count * n_groups, self.qk_group * hd, n)
-                orth = orthogonalize(groups, ns, self.refine).view(count, self.heads, hd, n)
+                orth = distributed_ns(groups, ns, self.refine, self.world).view(count, self.heads, hd, n)
                 update = torch.empty_like(q).scatter_(1, idx, orth).view(count, m, n)
             else:
-                update = orthogonalize(direction, ns, self.refine)
+                update = distributed_ns(direction, ns, self.refine, self.world)
 
             # 3. Normalización NorMuon V5 (strength=0.25, suelo relativo 1e-4, conserva norma)
             columns = (kind != "q_proj") and (m > n)
+            gain = lr * max(1.0, (m / n) ** 0.5)
+            limit = None
+            if self.max_ratio:
+                weights = torch.cat(ps) if kind == "expert" else torch.stack(ps)
+                limit = weights.norm(dim=(-2, -1), keepdim=True) * (self.max_ratio / gain)
+            # Un experto sin gradiente solo decae su momento. Congela pesos y varianza.
+            active = grad.ne(0).any(dim=(-2, -1), keepdim=True) if kind == "expert" else None
             _normuon_scale(update, grad, var, beta2=self.beta2, strength=self.strength,
-                           grad_stats=self.grad_stats, columns=columns)
+                           grad_stats=self.grad_stats, columns=columns, active=active, limit=limit)
 
-            # 4. Escala probada de Cauce max(1, sqrt(m/n)) + decaimiento acoplado
-            alpha = -lr * max(1.0, (m / n) ** 0.5)
-            torch._foreach_mul_(ps, 1.0 - self.wd_muon * lr)
+            # 4. Escala de Cauce y decaimiento desacoplado.
             if kind == "expert":
-                torch._foreach_add_(ps, update.view(count, e, m, n).unbind(0), alpha=alpha)
+                update.masked_fill_(~active, 0)
+                decay = 1.0 - active.view(count, e, 1, 1) * (self.wd_muon * lr)
+                torch._foreach_mul_(ps, decay.unbind(0))
+                torch._foreach_add_(ps, update.view(count, e, m, n).unbind(0), alpha=-gain)
             else:
-                torch._foreach_add_(ps, update.unbind(0), alpha=alpha)
+                torch._foreach_mul_(ps, 1.0 - self.wd_muon * lr)
+                torch._foreach_add_(ps, update.unbind(0), alpha=-gain)
         return lr
