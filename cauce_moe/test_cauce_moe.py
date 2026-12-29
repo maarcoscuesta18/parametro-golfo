@@ -309,6 +309,16 @@ class CauceMoETests(unittest.TestCase):
         self.assertTrue(all(p.isfinite().all() for p in self.model.parameters()))
         self.assertTrue(math.isfinite(self.model(self.ids).logits.sum().item()))
 
+    def test_bf16_autocast_backward(self):
+        opt = NorMuonV5MoE(self.model, batch=40)
+        self.model.zero_grad(set_to_none=True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = self.model.objective(self.ids[:, :-1], self.ids[:, 1:])
+        loss.backward()
+        self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in self.model.parameters()))
+        opt.step(0, 12500)
+        self.assertTrue(all(p.isfinite().all() for p in self.model.parameters()))
+
 
 if __name__ == "__main__":
     unittest.main()

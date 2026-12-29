@@ -55,15 +55,18 @@ class TileLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weights, owners):
         ctx.save_for_backward(x, weights, owners)
-        return torch.bmm(x, weights.index_select(0, owners).mT)
+        return torch.bmm(x, weights.to(x.dtype).index_select(0, owners).mT)
 
     @staticmethod
     def backward(ctx, dy):
         x, weights, owners = ctx.saved_tensors
-        dx = torch.bmm(dy, weights.index_select(0, owners))
-        dw = torch.zeros_like(weights)
-        dw.index_add_(0, owners, torch.bmm(dy.mT, x))
-        return dx, dw, None
+        dy_c = dy.to(x.dtype)
+        w_c = weights.to(x.dtype)
+        dx = torch.bmm(dy_c, w_c.index_select(0, owners))
+        dw_dtype = torch.promote_types(weights.dtype, torch.float32)
+        dw = torch.zeros(weights.shape, device=weights.device, dtype=dw_dtype)
+        dw.index_add_(0, owners, torch.bmm(dy_c.mT, x).to(dw_dtype))
+        return dx.to(dy.dtype), dw.to(weights.dtype), None
 
 
 def tiled_experts(x, experts, counts, up, down):
@@ -77,8 +80,8 @@ def tiled_experts(x, experts, counts, up, down):
     owners.clamp_max_(len(counts) - 1)
     slots = torch.arange(n, device=x.device) + (pad.cumsum(0) - pad).index_select(0, experts)
     padded = x.new_zeros(blocks * tile, x.size(1)).index_copy_(0, slots, x)
-    h = TileLinear.apply(padded.view(blocks, tile, -1), up.to(x.dtype), owners)
-    y = TileLinear.apply(F.relu(h).square(), down.to(x.dtype), owners)
+    h = TileLinear.apply(padded.view(blocks, tile, -1), up, owners)
+    y = TileLinear.apply(F.relu(h).square(), down, owners)
     return y.flatten(0, 1).index_select(0, slots)
 
 
