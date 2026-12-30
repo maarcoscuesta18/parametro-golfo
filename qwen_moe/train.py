@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 import torch
 import torch.distributed as dist
 from huggingface_hub import hf_hub_download
-from modeling_qwen_moe import QwenMiniConfig, QwenMiniLM
+from modeling_qwen_moe import QwenMiniConfig, QwenMiniLM, grouped_backend
 from optim import NorMuonV5MoE, router_rate, wsd
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.parallel import DistributedDataParallel
@@ -31,6 +31,7 @@ SHARD_ROWS = 500_000
 SPARSE_ROWS = 1_680_000
 V2_ROWS = 864_000
 V3_ROWS = 720_000
+V4_ROWS = 680_000
 SHARD = "data/train-00000-of-00004.parquet"
 SHARD_SHA256 = "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766"
 
@@ -68,6 +69,16 @@ V3 = {
     "buckets": 65536,
     "memory_dim": 24,
     "lex_dropout": 0.1,
+}
+V4 = {
+    **V3,
+    "v4": True,
+    "v31": True,
+    "num_hidden_layers": 16,
+    "num_experts": 32,
+    "expert_size": 256,
+    "top_k": 3,
+    "integral_router": True,
 }
 # Coeficientes proporcionales a cuota del examen / cuota del corpus (multiplicados por 7).
 ROUTER_WEIGHTS = {"es": 4, "ca": 14, "gl": 14, "eu": 14}
@@ -127,7 +138,17 @@ V2_TRIALS = {
 
 
 def plan(batch=40, world=1, *, profile="base"):
-    count = {"base": SHARD_ROWS, "sparse": SPARSE_ROWS, "v2": V2_ROWS, "v3": V3_ROWS}[profile]
+    count = {
+        "base": SHARD_ROWS,
+        "sparse": SPARSE_ROWS,
+        "v2": V2_ROWS,
+        "v3": V3_ROWS,
+        "v31": V3_ROWS,
+        "v4": V4_ROWS,
+        "v41": V4_ROWS,
+    }[profile]
+    if profile in ("v4", "v41") and not SHARD_ROWS <= count <= 750_000:
+        raise ValueError("V4 requiere entre 500.000 y 750.000 lecturas")
     if batch < 1 or count % batch or world < 1 or batch % world:
         raise ValueError(f"--lote debe dividir {count} y ser múltiplo del número de GPU")
     steps = count // batch
@@ -232,9 +253,7 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
     ns, scalar = opt.costs()
     adam = sum(p.numel() for group in opt.adam.param_groups for p in group["params"])
     # Cotas por canal, activación, puntuación de atención, experto y logit (ida y vuelta).
-    allowance = layers * (
-        384 * d + 48 * c.top_k * c.expert_size + 32 * c.num_attention_heads * T + 256 * c.num_experts
-    )
+    allowance = layers * (384 * d + 48 * c.top_k * c.expert_size + 32 * c.num_attention_heads * T + 256 * c.num_experts)
     allowance += 48 * (c.vocab_size + c.pointer_heads * T) + 128 * d
     # Reserva para teselas causales de 128, incluida la diagonal completa.
     padded = ((T + 127) // 128) * 128
@@ -259,6 +278,17 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
         parts["canon_puertas_saltos"] = layers * (128 * d + 48 * c.expert_size + 32 * c.num_experts) * tokens
         parts["sufijos"] = 128 * T * tokens
         parts["memoria_lexica"] = (512 + 128 * 6 * c.memory_dim) * tokens
+    if c.v31:
+        parts["confianza_copia"] = (256 * T + 4 * c.vocab_size + 1024) * tokens
+        parts["residuo_v"] = 16 * (layers - 1) * c.num_key_value_heads * c.head_dim * tokens
+    if c.v4:
+        parts["control_router"] = 128 * layers * c.num_experts * steps * opt.world
+    if c.v41:
+        parts["router_adaptativo"] = (8 * d + 64 * layers * c.top_k) * tokens + (
+            64 * layers * c.num_experts + 16 * d
+        ) * steps * opt.world
+    if c.v4:
+        parts["bancos_y_mezcla"] = (128 * T + 128 * 8 * c.memory_dim + 4096) * tokens
     flops_6nd_activos = 6 * n_active * tokens
     flops_total = sum(parts.values())
     if max(flops_6nd_activos, flops_total) > 3 * 10**17:
@@ -278,14 +308,29 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
 def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma, profile="base"):
     c = net.config
     return dict(
-        arquitectura=f"qwen-mini-moe-{profile}" if profile in ("v2", "v3") else "qwen-mini-moe",
+        arquitectura=f"qwen-mini-moe-{profile}" if profile in ("v2", "v3", "v31", "v4", "v41") else "qwen-mini-moe",
+        **({"control_router": "integral" if c.integral_router else "signo"} if c.v4 else {}),
+        **(
+            {
+                "mezcla_expertos": "sigmoide_normalizada",
+                "ganancia_router": [0.5, 1.5],
+                "centro_ema": 0.02,
+                "carga_ema": 0.05,
+                "limite_experto": opt.expert_cap,
+                "wsd_adamw": {key: list(v) for key, v in opt.schedules.items()},
+            }
+            if c.v41
+            else {}
+        ),
         **(
             {
                 "expertos_compartidos": 1,
-                "bancos_lexicos": 6,
+                "bancos_lexicos": 8 if c.v4 else 6,
+                **({"copia_canonica": 2, "mezcla_conjunta": True, "dispatch": "auto"} if c.v4 else {}),
                 "lex_dropout": c.lex_dropout,
                 "pesos_router": ROUTER_WEIGHTS,
-                "sufijos": [1, 2, 3],
+                "sufijos": [1, 2, 3, 4, 6] if c.v31 else [1, 2, 3],
+                **({"muon_ple": opt.muon_ple, "nll": "sqrt_pesos_router_lote", "residuo_v": True} if c.v31 else {}),
                 "canon_retardos": 2,
                 "saltos": c.num_hidden_layers // 2,
             }
@@ -317,7 +362,7 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
         pointer_dim=c.pointer_dim,
         aux_loss_coef=c.aux_loss_coef,
         router_gamma=gamma,
-        optimizador="adamw" if opt.adam_only else "normuon-v5-adamw",
+        optimizador="adamw" if opt.adam_only else "normuon-v6-adamw" if opt.v6 else "normuon-v5-adamw",
         wsd={
             "warmup": opt.warmup,
             "estable": 1 - opt.warmup - opt.cooldown,
@@ -329,7 +374,13 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
         clip=1.0,
         ema_min=0.005,
         adamw=[
-            {"lr": g["peak"], "wd": g["weight_decay"], "betas": list(g["betas"])} for g in opt.adam.param_groups
+            {
+                "lr": g["peak"],
+                "wd": g["weight_decay"],
+                "betas": list(g["betas"]),
+                **({"schedule": g["schedule"]} if c.v41 else {}),
+            }
+            for g in opt.adam.param_groups
         ],
         lr_muon=opt.lr_muon,
         lr_router=opt.lr_router,
@@ -418,12 +469,15 @@ def export(out, name, net, tok, ema):
 
 
 def backward_step(forward, batch, micro, rank, world, device, bf16, aux_coef, *, with_lang=False):
+    # La media debe ser idéntica en todas las réplicas y microlotes.
+    weight_mean = batch[:, -1].float().sqrt().mean().to(device) if with_lang else None
     chunks = batch[rank::world].split(micro)
     losses = torch.zeros(2, device=device)
     for j, chunk in enumerate(chunks):
         xy = chunk.to(device, dtype=torch.long, non_blocking=True)
         kwargs = {}
         if with_lang:
+            kwargs["weight_mean"] = weight_mean
             kwargs["row_weights"] = xy[:, -1].float()
             xy = xy[:, :-1]
         defer = world > 1 and j + 1 < len(chunks)
@@ -440,6 +494,8 @@ def backward_step(forward, batch, micro, rank, world, device, bf16, aux_coef, *,
 
 def sync_router(net, world, gamma, log):
     if world > 1:
+        if net.config.v41:
+            dist.all_reduce(net.layers[0].moe._input_sum)
         for layer in net.layers:
             dist.all_reduce(layer.moe._load_counts)
             if net.config.v3:
@@ -511,6 +567,11 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
     device = torch.device("cuda", local)
     main_rank = rank == 0
     bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
+    if config.v4:
+        mm = grouped_backend(device, config.hidden_size, config.expert_size) if bf16 else None
+        cfg["dispatch"] = "grouped_mm" if mm is not None else "packed"
+        if main_rank:
+            print(f"V4 dispatch: {cfg['dispatch']}", flush=True)
     cfg.update(gpu=torch.cuda.get_device_name(), precision="bf16" if bf16 else "fp32", sdpa=["flash", "efficient"])
     if digest(TOKENIZER) != "05427ec66211f24c48911cfc0737fce4d4aca58e418d362741202d9639adbb55":
         raise ValueError("Tokenizador incorrecto")
@@ -611,9 +672,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                         perdida_aux=aux,
                         grad=grad.item(),
                         lr=lr,
-                        lr_experts=lr
-                        if opt.adam_only
-                        else opt.lr_experts * wsd(i, steps, opt.warmup, opt.cooldown),
+                        lr_experts=lr if opt.adam_only else opt.lr_experts * wsd(i, steps, opt.warmup, opt.cooldown),
                         router_gamma=gamma,
                         segundos=elapsed,
                         vram_gib=peak.item() / 2**30,
@@ -686,13 +745,28 @@ def main(argv=None):
         const="v3",
         help="14 capas, dos expertos de 16 más uno compartido y 720 M tokens",
     )
+    profiles.add_argument(
+        "--v31",
+        dest="profile",
+        action="store_const",
+        const="v31",
+        help="V3.1 con copia adaptativa, residuos V y NLL ponderada",
+    )
+    profiles.add_argument(
+        "--v4", dest="profile", action="store_const", const="v4", help="16 capas, MoE 32 top-3 y 680 M de tokens"
+    )
+    profiles.add_argument(
+        "--v41", dest="profile", action="store_const", const="v41", help="V4.1 con router adaptativo y NorMuon V6"
+    )
+    ap.add_argument("--router-sign", action="store_true", help="Control V4 con el sesgo de V3.1")
+    ap.add_argument("--muon-ple", action="store_true", help="NorMuon por capa en la tabla PLE de V3.1 o V4")
     ap.set_defaults(profile="base")
     ap.add_argument("--semilla", type=int, default=101)
     ap.add_argument("--lote", type=int, default=40)
     ap.add_argument("--micro", type=int)
     ap.add_argument("--hasta", type=int)
     ap.add_argument("--num-experts", type=int)
-    ap.add_argument("--top-k", type=int, default=2)
+    ap.add_argument("--top-k", type=int)
     ap.add_argument("--expert-size", type=int)
     ap.add_argument("--adam-only", action="store_true")
     ap.add_argument("--kv-heads", dest="num_key_value_heads", type=int)
@@ -722,8 +796,10 @@ def main(argv=None):
     ap.add_argument("--resume-every", type=int, default=1250)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
-    args.recipe = args.recipe or ("balanced_decay" if args.profile in ("v2", "v3") else "tuned")
-    if args.profile == "v3":
+    if args.router_sign and args.profile != "v4":
+        raise ValueError("--router-sign requiere --v4")
+    args.recipe = args.recipe or ("balanced_decay" if args.profile in ("v2", "v3", "v31", "v4", "v41") else "tuned")
+    if args.profile in ("v3", "v31", "v4", "v41"):
         if args.recipe != "balanced_decay":
             raise ValueError("V3 parte de balanced_decay")
         overrides = BALANCED | {"aux": 0.005}
@@ -756,13 +832,22 @@ def main(argv=None):
         if value is not None:
             overrides[key] = value
     model_cfg = {
-        **{"base": {}, "sparse": SPARSE, "v2": V2, "v3": V3}[args.profile],
-        "top_k": args.top_k,
+        **{
+            "base": {},
+            "sparse": SPARSE,
+            "v2": V2,
+            "v3": V3,
+            "v31": V3 | {"v31": True},
+            "v4": V4,
+            "v41": V4 | {"v41": True},
+        }[args.profile],
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,
         "aux_loss_coef": overrides.pop("aux", 0.01),
     }
-    for key in ("num_experts", "expert_size", "num_key_value_heads"):
+    if args.router_sign:
+        model_cfg["integral_router"] = False
+    for key in ("num_experts", "expert_size", "num_key_value_heads", "top_k"):
         if getattr(args, key) is not None:
             model_cfg[key] = getattr(args, key)
     opt_cfg = {
@@ -774,9 +859,15 @@ def main(argv=None):
         "refine": bool(args.refine),
         "max_ratio": args.max_ratio,
     }
-    variant = "adamw" if args.adam_only else "v5"
+    if args.muon_ple:
+        if args.profile not in ("v31", "v4") or args.adam_only:
+            raise ValueError("--muon-ple requiere --v31 o --v4 sin --adam-only")
+        opt_cfg["muon_ple"] = True
+    variant = "adamw" if args.adam_only else "v6" if args.profile == "v41" else "v5"
     if args.profile != "base":
-        variant += "-" + args.profile
+        variant += "-" + args.profile + ("-muon-ple" if args.muon_ple else "")
+    if args.router_sign:
+        variant += "-sign"
     return train(
         args.salida or ROOT / f"resultados/qwen-mini-{variant}-{args.recipe}/s{args.semilla}",
         seed=args.semilla,

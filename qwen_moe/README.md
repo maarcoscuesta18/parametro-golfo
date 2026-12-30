@@ -1,5 +1,39 @@
 # Qwen Mini MoE v3 para Minigolfo · 720 M de tokens
 
+## V4.1 · receta recomendada de 680 M de tokens
+
+Ejecuta `python qwen_moe/train.py --v41 --plan` para inspeccionar el plan. El cuaderno de V4.1 usa una carpeta de Drive nueva y no reanuda estados de V4. El lote global sigue siendo 40, con 17.000 pasos y 180.000 repeticiones tras las primeras 500.000 filas. Estimación para una GPU de 254,132 PFLOP por operaciones y 295,780 PFLOP por 6ND activo.
+
+- El router selecciona por logit más sesgo y combina las tres sigmoides normalizadas sin sesgo. Solo se centra la entrada del primer router, restando una media móvil de pasos terminados (peso nuevo 0,02). La ganancia del controlador integral se multiplica por `min(1.5, 0.5 + 2 × RMS(error))` en cada capa. El valor base sigue decayendo durante el enfriamiento.
+- NorMuon V6 reutiliza los espacios de trabajo de Newton–Schulz. El promedio móvil de carga relativa (peso nuevo 0,05) modula el tamaño de actualización de cada experto enrutado con `clip(carga^(1/8), 0.85, 1.10)`. El experto compartido conserva factor uno. El paso de cada matriz de experto se limita al 4 % de su norma antes del decaimiento desacoplado. Sin gradiente solo decae el momento.
+- AdamW usa WSD independiente por grupo. Los porcentajes de subida y enfriamiento son 2/40 para router, 1/30 para tablas de entrada, PLE y memoria, 1,5/35 para la salida de vocabulario y 1/35 para el resto. Se mantienen los picos de LR y el suelo del 3 %.
+
+Los valores anteriores son decisiones experimentales. Falta medir convergencia, velocidad y BPB en A100.
+
+La [propuesta V4](V4.md) incluye el análisis de los envíos y artículos, el plan de 680 M de tokens y una comparación reproducible de dos controles del router. Se puede inspeccionar sin entrenar con `python qwen_moe/train.py --v4 --plan`.
+
+## Variante experimental V3.1
+
+Desde la raíz, ejecuta el plan y quita `--plan` para entrenar. Cada variante usa una carpeta distinta.
+
+```bash
+python qwen_moe/train.py --v31 --plan
+python qwen_moe/train.py --v31 --muon-ple --plan
+python qwen_moe/train.py --v31 --adam-only --plan
+```
+
+V3.1 mantiene el calendario de V3. Añade 1.212 parámetros y tres cambios.
+
+- Cada capa posterior a la primera mezcla sus valores de atención con los de la primera antes de expandir GQA. La fracción inicial es σ(−2).
+- La copia compara sufijos de 1, 2, 3, 4 y 6 tokens dentro del documento. Los dos selectores reciben frecuencia, concentración, entropía, distancia y acuerdo con el puntero. Los histogramas agrupan por ID y solo cuentan sucesores ya observados. Las estadísticas se calculan sin gradiente.
+- La NLL de entrenamiento pondera cada fila por la raíz del peso del router dividida por la media de esas raíces en el lote global. El registro muestra esa NLL ponderada. La evaluación conserva la distribución original y no necesita idioma.
+
+AdamW conserva el router a 0,001 con decaimiento 0,01. Las puertas y la proyección de confianza usan 0,0014 sin decaimiento. NorMuon reutiliza la norma del gradiente para detectar expertos inactivos cuando el momento es adaptativo. Por defecto PLE sigue en AdamW. Con `--muon-ple` se ortogonalizan por separado 14 matrices de 16.384 × 24 con 5 iteraciones, LR pico 0,007 y sin decaimiento. Las filas sin gradiente no cambian de peso. Las tablas léxicas siguen en AdamW. El control `--adam-only` desactiva todo NorMuon.
+
+El plan predeterminado estima 254,830 PFLOP por operaciones y 287,669 por 6ND activo. Con NorMuon en PLE estima 254,885 y 287,669 respectivamente. Falta comparar BPB, memoria y velocidad en A100. Para reanudar V3 usa el cuaderno original con su código fijado.
+
+## Receta original V3
+
 [Abrir V3 en Colab](https://colab.research.google.com/github/maarcoscuesta18/parametro-golfo/blob/qwen3-moe-v2-normuon-v5/colab_qwen_moe_v3.ipynb) · [Cuaderno de una celda](../colab_qwen_moe_v3.ipynb) · [Reglas](../README.md#reglas)
 
 Elige una A100, pulsa **Ejecutar todas** y autoriza Drive. El [entrenador fijado](https://github.com/maarcoscuesta18/parametro-golfo/commit/a533633f9598f1df26aa19cbae8737b2f1e989aa) arranca desde cero con una receta fija y sin barrido de hiperparámetros. Al acabar, evalúa los cinco cortes oficiales. Falta medir BPB, velocidad y VRAM en A100.

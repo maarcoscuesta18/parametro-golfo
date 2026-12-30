@@ -19,11 +19,14 @@ import torch.nn.functional as F
 from modeling_qwen_moe import (
     QwenMiniConfig,
     QwenMiniLM,
+    adaptive_copy,
     canon,
     dispatch_experts,
     dispatch_packed,
+    grouped_experts,
     lexical_ids,
     lexical_v3,
+    router_error,
     suffix_copy,
 )
 from optim import NorMuonV5MoE, distributed_ns, orthogonalize, router_rate, wsd
@@ -254,6 +257,203 @@ class QwenMiniTests(unittest.TestCase):
         cfg.v3 = cfg.packed_experts = True
         cfg.lex_dropout = 0.1
         return QwenMiniLM(cfg)
+
+    def model_v31(self):
+        cfg = self.model_v3().config
+        cfg.v31 = True
+        cfg.lex_dropout = 0
+        return QwenMiniLM(cfg)
+
+    def test_v4_budget_and_control(self):
+        with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
+            cfg = main(["--v4", "--plan"])
+            control = main(["--v4", "--router-sign", "--plan"])
+            self.assertEqual((cfg["capas"], cfg["num_experts"], cfg["top_k"]), (16, 32, 3))
+            self.assertEqual((cfg["filas_distintas"], cfg["filas_repetidas"]), (500_000, 180_000))
+            self.assertEqual(cfg["tokens"], 680_000_000)
+            self.assertEqual(cfg["bancos_lexicos"], 8)
+            self.assertTrue(cfg["mezcla_conjunta"])
+            self.assertEqual(list(cfg["checkpoints"].values()), [1700, 4250, 8500, 12750, 17000])
+            self.assertLess(max(cfg["flops"], cfg["flops_6nd_activos"]), 3e17)
+            self.assertEqual(cfg["flops"], control["flops"])
+            self.assertNotEqual(cfg["salida"], control["salida"])
+            self.assertEqual((cfg["control_router"], control["control_router"]), ("integral", "signo"))
+            with self.assertRaises(ValueError):
+                main(["--v31", "--router-sign", "--plan"])
+            with patch("train.V4_ROWS", 750_400), self.assertRaisesRegex(ValueError, "750"):
+                main(["--v4", "--plan"])
+
+    def test_v41_router_and_resume(self):
+        cfg = self.model_v31().config
+        cfg.v4 = cfg.v41 = cfg.integral_router = True
+        cfg.top_k = 3
+        net = QwenMiniLM(cfg)
+        moe = net.layers[0].moe
+        opt = NorMuonV5MoE(net)
+        with torch.no_grad():
+            idx, weights, logits = moe.route(torch.randn(12, cfg.hidden_size))
+            sigmoid = logits.gather(-1, idx).sigmoid()
+            torch.testing.assert_close(weights, sigmoid / sigmoid.sum(-1, keepdim=True))
+        ids = self.ids
+        net.objective(ids[:, :-1], ids[:, 1:]).backward()
+        self.assertEqual(moe.router_center.count_nonzero(), 0)
+        expected = moe._input_sum.clone() * (0.02 / (ids[:, :-1].numel()))
+        opt.step(0, 1000)
+        sync_router(net, 1, 0.005, True)
+        torch.testing.assert_close(moe.router_center, expected)
+        self.assertEqual(moe._input_sum.count_nonzero(), 0)
+        self.assertFalse(torch.equal(net.expert_load_ema, torch.ones_like(net.expert_load_ema)))
+        for g in opt.adam.param_groups:
+            self.assertAlmostEqual(g["lr"], g["peak"] * wsd(0, 1000, *opt.schedules[g["schedule"]]))
+        resumed = QwenMiniLM(cfg)
+        other = NorMuonV5MoE(resumed)
+        resumed.load_state_dict(net.state_dict())
+        other.load_state_dict(copy.deepcopy(opt.state_dict()))
+        for model, optimizer in ((net, opt), (resumed, other)):
+            model.zero_grad()
+            model.objective(ids[:, :-1], ids[:, 1:]).backward()
+            optimizer.step(1, 1000)
+            sync_router(model, 1, 0.005, False)
+        torch.testing.assert_close(net.state_dict(), resumed.state_dict())
+        net.eval()
+        torch.testing.assert_close(net(ids).logits[:1, :5], net(ids[:1, :5]).logits)
+
+    def test_v41_expert_cap_and_ns(self):
+        for shape in ((3, 8, 16), (4, 16, 8), (2, 8, 8)):
+            x = torch.randn(shape)
+            torch.testing.assert_close(orthogonalize(x, 5, reuse=True), orthogonalize(x, 5))
+        cfg = self.model_v31().config
+        cfg.v4 = cfg.v41 = cfg.integral_router = True
+        net = QwenMiniLM(cfg)
+        net.expert_load_ema[:, 0] = 0.001
+        opt = NorMuonV5MoE(net, wd_muon=0, lr_experts=1.0)
+        for p in net.parameters():
+            p.grad = torch.randn_like(p)
+        p = net.layers[0].moe.w_gate_up
+        p.grad[0].zero_()
+        before = p.detach().clone()
+        opt.step(50, 100)
+        ratios = (p - before).norm(dim=(-1, -2)) / before.norm(dim=(-1, -2))
+        self.assertEqual(ratios[0], 0)
+        torch.testing.assert_close(ratios[1:], torch.full_like(ratios[1:], 0.04))
+
+    def test_v4_memory_and_mixture(self):
+        cfg = self.model_v31().config
+        cfg.v4 = cfg.integral_router = True
+        net = QwenMiniLM(cfg)
+        net.forms[12, 0] = 2
+        ids = torch.tensor([[2, 3, 9, 12, 3, 9, 1, 12, 3]])
+        keys = lexical_v3(ids, 1, cfg.buckets, net.forms, extended=True)
+        self.assertEqual(keys.shape[-1], 8)
+        torch.testing.assert_close(keys[:, 6:], lexical_v3(ids[:, 6:], 1, cfg.buckets, net.forms, extended=True))
+        with torch.no_grad():
+            net.suffix_gate.weight.zero_()
+            net.confidence[-1].weight.normal_(std=0.1)
+        net.eval()
+        logits = net(ids).logits
+        torch.testing.assert_close(logits.logsumexp(-1), torch.zeros_like(ids, dtype=torch.float))
+        torch.testing.assert_close(net(ids[:, :5]).logits, logits[:, :5])
+        torch.testing.assert_close(net.objective(ids[:, :-1], ids[:, 1:]), net(ids, labels=ids).loss)
+        _, mass, _ = net.distributions(ids)
+        self.assertGreater(mass[0, 4, 2].item(), 0.3)
+        self.assertFalse(mass[0, 8, :6].any())
+        net.train()
+        net.objective(ids[:, :-1], ids[:, 1:]).backward()
+        for p in (net.bank_gate.weight, net.confidence[0].weight, net.suffix_gate.weight):
+            self.assertTrue(p.grad.isfinite().all() and p.grad.abs().sum() > 0)
+        with tempfile.TemporaryDirectory() as d:
+            net.save_pretrained(d)
+            restored = AutoModelForCausalLM.from_pretrained(d, trust_remote_code=True)
+            torch.testing.assert_close(restored(ids).logits, logits)
+
+    def test_integral_router(self):
+        raw = torch.tensor([[10, 10, 10, 10], [40, 0, 0, 0]])
+        weighted = torch.tensor([[4., 8., 12., 16.], [40., 0., 0., 0.]])
+        error = router_error(raw, weighted)
+        torch.testing.assert_close(error[0], torch.tensor([0.3, 0.1, -0.1, -0.3]))
+        torch.testing.assert_close(error.mean(1), torch.zeros(2))
+        torch.testing.assert_close(error, router_error(raw * 2, weighted * 7))
+        net = self.model_v31()
+        net.config.integral_router = True
+        moe = net.layers[0].moe
+        moe._load_counts.copy_(raw[0])
+        moe._weighted_counts.copy_(weighted[0])
+        stats = net.update_router_bias(0.005, log=True)
+        torch.testing.assert_close(moe.router_bias, error[0] * 0.005)
+        self.assertAlmostEqual(stats["max_media_ponderada_por_capa"][0], 1.6)
+        self.assertEqual(moe._weighted_counts.sum(), 0)
+        net.update_router_bias(0)
+        net.eval()
+        logits = net(self.ids).logits
+        torch.testing.assert_close(logits[:1, :5], net(self.ids[:1, :5]).logits)
+        torch.testing.assert_close(moe.router_bias, error[0] * 0.005)
+
+    def test_v31_budget(self):
+        with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
+            plain = main(["--v31", "--plan"])
+            ple = main(["--v31", "--plan", "--muon-ple"])
+            self.assertGreater(ple["flops"], plain["flops"])
+            self.assertLess(max(ple["flops"], ple["flops_6nd_activos"]), 3e17)
+            self.assertEqual(ple["sufijos"], [1, 2, 3, 4, 6])
+            self.assertNotEqual(ple["salida"], plain["salida"])
+            with self.assertRaises(ValueError):
+                main(["--v31", "--plan", "--muon-ple", "--adam-only"])
+
+    def test_v31_copy(self):
+        net = self.model_v31()
+        ids = torch.tensor([[2, 3, 4, 5, 6, 7, 9, 2, 3, 4, 5, 6, 7, 1, 7]])
+        doc = ids.eq(1).cumsum(-1)
+        allowed = (doc[:, :, None] == doc[:, None, :]).tril()
+        pointer = allowed.float() / allowed.sum(-1, keepdim=True)
+        logits = torch.zeros(1, ids.size(1), 6)
+        logits[..., -1] = 100
+        copied, _ = adaptive_copy(ids, allowed, pointer, logits, 1, net.confidence, 32)
+        torch.testing.assert_close(copied[0, 12, 6], torch.tensor(1.0))
+        torch.testing.assert_close(copied[0, -1], pointer[0, -1])
+        net.eval()
+        torch.nn.init.normal_(net.confidence.weight, std=0.1)
+        out = net(ids).logits
+        for n in (1, 6, 9, 13):
+            torch.testing.assert_close(out[:, :n], net(ids[:, :n]).logits)
+        torch.testing.assert_close(out.exp().sum(-1), torch.ones_like(ids, dtype=torch.float))
+        with tempfile.TemporaryDirectory() as d:
+            net.save_pretrained(d)
+            restored = AutoModelForCausalLM.from_pretrained(d, trust_remote_code=True)
+            torch.testing.assert_close(restored(ids).logits, out)
+
+    def test_v31_global_weights(self):
+        net = self.model_v31()
+        batch = torch.cat([self.ids, torch.tensor([[4], [14]])], dim=1)
+        with torch.no_grad():
+            loss = torch.stack([net.objective(row[:, :-1], row[:, 1:]) for row in self.ids.split(1)])
+            w = batch[:, -1].float().sqrt()
+            expected = (loss * w).sum() / w.sum()
+        for micro in (1, 2):
+            net.zero_grad()
+            actual = backward_step(net, batch, micro, 0, 1, torch.device("cpu"), False, 0, with_lang=True)
+            torch.testing.assert_close(actual[0], expected)
+            self.assertTrue(net.value_mix.grad.abs().sum() > 0)
+            self.assertTrue(net.confidence.weight.grad.abs().sum() > 0)
+
+    def test_v31_ple_resume(self):
+        net = self.model_v31()
+        opt = NorMuonV5MoE(net, muon_ple=True, max_ratio=0.1)
+        self.assertFalse(any(net.ple.weight is p for g in opt.adam.param_groups for p in g["params"]))
+        net.objective(self.ids[:, :-1], self.ids[:, 1:]).backward()
+        before = net.ple.weight.detach().clone()
+        opt.step(0, 100)
+        self.assertFalse(torch.equal(net.ple.weight[4], before[4]))
+        ref = copy.deepcopy(net)
+        resumed = NorMuonV5MoE(ref, muon_ple=True, max_ratio=0.1)
+        resumed.load_state_dict(copy.deepcopy(opt.state_dict()))
+        before = net.ple.weight.detach().clone()
+        for model, optimizer in ((net, opt), (ref, resumed)):
+            model.zero_grad()
+            model.objective(self.ids[1:, :-1], self.ids[1:, 1:]).backward()
+            optimizer.step(1, 100)
+            self.assertTrue(torch.equal(before[4], model.ple.weight[4]))
+        for a, b in zip(net.parameters(), ref.parameters(), strict=True):
+            torch.testing.assert_close(a, b)
 
     def test_v3_plan(self):
         with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
@@ -613,10 +813,20 @@ class QwenMiniTests(unittest.TestCase):
         ]
         gu = torch.stack((gate, up), dim=1).flatten(0, 1)
         result = dispatch_packed(x, counts, gu, down)
+        def reference_mm(rows, weights, offs):
+            sizes = offs.diff(prepend=offs.new_zeros(1)).tolist()
+            return torch.cat([part @ w for part, w in zip(rows.split(sizes), weights, strict=True)])
+
+        grouped = grouped_experts(x, counts, gu.view(4, 12, 8), down, reference_mm)
+        torch.testing.assert_close(grouped, result)
         expected = dispatch_experts(x, counts, up, gate, down)
         torch.testing.assert_close(result, expected)
         dy = torch.randn_like(result)
         args = (x, up, gate, down)
+        torch.testing.assert_close(
+            torch.autograd.grad(grouped, args, dy, retain_graph=True),
+            torch.autograd.grad(result, args, dy, retain_graph=True),
+        )
         torch.testing.assert_close(torch.autograd.grad(result, args, dy), torch.autograd.grad(expected, args, dy))
 
         cfg = copy.deepcopy(self.cfg)
@@ -903,7 +1113,7 @@ class QwenMiniTests(unittest.TestCase):
         gu = torch.empty(32, 576, 512, device="cuda").normal_(std=0.02).requires_grad_()
         down = torch.empty(16, 512, 576, device="cuda").normal_(std=0.02).requires_grad_()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            y = dispatch_packed(x, counts, gu, down)
+            y = dispatch_packed(x, counts, gu, down, grouped=True)
             with torch.no_grad():
                 reference = dispatch_experts(x, counts, gu[1::2], gu[0::2], down)
         self.assertEqual(y.dtype, torch.bfloat16)
