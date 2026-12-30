@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -22,6 +24,7 @@ from train import (
     T,
     backward_step,
     budget,
+    digest,
     main,
     microbatch,
     param_counts,
@@ -29,6 +32,7 @@ from train import (
     prepare_output,
     save_resume,
     sync_router,
+    training_batches,
     trim_log,
 )
 from transformers import AutoModelForCausalLM
@@ -162,6 +166,58 @@ class QwenMiniTests(unittest.TestCase):
         self.assertEqual(microbatch(40, 4, None), 10)
         self.assertEqual(microbatch(40, 1, None), 20)
         self.assertEqual([i * batch * T for i in cuts], [p * 5_000_000 for p in (10, 25, 50, 75, 100)])
+
+    def test_sparse_budget_and_control(self):
+        with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
+            base = main(["--plan"])
+            sparse = main(["--plan", "--sparse"])
+            control = main(["--plan", "--sparse", "--adam-only"])
+            with self.assertRaisesRegex(ValueError, "presupuesto"):
+                main(["--plan", "--sparse", "--top-k", "4"])
+            with self.assertRaisesRegex(ValueError, "hasta"):
+                main(["--plan", "--sparse", "--hasta", "42001"])
+        self.assertNotEqual(base["salida"], sparse["salida"])
+        self.assertNotEqual(sparse["salida"], control["salida"])
+        self.assertEqual(len(base["sha256_parquet"]), 1)
+        self.assertEqual(base["filas"], 500_000)
+        for cfg in (sparse, control):
+            self.assertEqual((cfg["parametros"], cfg["activos"]), (139_627_908, 29_035_908))
+            self.assertEqual((cfg["num_experts"], cfg["top_k"]), (32, 2))
+            self.assertEqual((cfg["filas"], cfg["contexto"], cfg["tokens"]), (1_680_000, 1000, 1_680_000_000))
+            self.assertEqual(len(cfg["sha256_parquet"]), 4)
+            self.assertEqual(cfg["pasos"], 42_000)
+            self.assertEqual(cfg["checkpoints"], {f"ck_{p:03}": 420 * p for p in (10, 25, 50, 75, 100)})
+            self.assertEqual(cfg["flops"], sum(cfg["desglose"].values()))
+            self.assertLessEqual(max(cfg["flops"], cfg["flops_6nd_activos"]), 3 * 10**17)
+        self.assertGreater(sparse["flops"], control["flops"])
+
+    def test_ordered_shards_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {}
+            for i in range(4):
+                path = Path(tmp) / f"train-{i:05d}-of-00004.parquet"
+                table = pa.table({"tokens": [[n] * (T + 1) for n in range(5 * i, 5 * i + 5)]})
+                pq.write_table(table, path, row_group_size=2)
+                files[f"data/{path.name}"] = path
+            hashes = [digest(path) for path in files.values()]
+            with (
+                patch("train.SHARD_ROWS", 5),
+                patch("train.SPARSE_ROWS", 18),
+                patch("train.SHARD_HASHES", hashes),
+                patch("train.hf_hub_download", side_effect=lambda repo, name, **kw: files[name]) as download,
+            ):
+                batches = list(training_batches(0, 6, 3))
+                self.assertEqual([len(x) for x in batches], [3] * 6)
+                self.assertEqual(torch.cat(batches)[:, 0].tolist(), list(range(18)))
+                download.reset_mock()
+                resumed = list(training_batches(4, 6, 3))
+                self.assertEqual(download.call_count, 2)
+                torch.testing.assert_close(torch.cat(resumed), torch.cat(batches[4:]))
+                with self.assertRaisesRegex(ValueError, "Prefijo"):
+                    list(training_batches(0, 7, 3))
+                hashes[2] = "incorrecto"
+                with self.assertRaisesRegex(ValueError, "Parquet incorrecto"):
+                    list(training_batches(4, 6, 3))
 
     def test_bad_arguments(self):
         cases = {

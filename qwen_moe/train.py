@@ -1,4 +1,4 @@
-"""Entrena Qwen Mini MoE con NorMuon V5 en MiniGolfo (500M tokens, <= 3e17 FLOPs)."""
+"""Entrena Qwen Mini MoE con NorMuon V5 en Minigolfo (<= 3e17 FLOPs)."""
 
 import argparse
 import contextlib
@@ -26,6 +26,27 @@ TOKENIZER = ROOT / "tokenizer/spanislm-16k-baseline/tokenizer.json"
 DATA = "rubenfb23/parametro-golfo-train"
 REV = "afaac338583a34e7437504a26f2bfb12f7424285"
 T = 1000
+SHARD_ROWS = 500_000
+SPARSE_ROWS = 1_680_000
+SHARD_HASHES = (
+    "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766",
+    "5245348d055dec3adbf7cadacd0bdfcdd2fb10540199445fef756f55de42087a",
+    "b98679d00b9703affa381d80e31a738f94112782619ec86282370cdb29259db7",
+    "05645d7d2afe9f467242ebf4f2cdf2cbb3f4788e9776c73b170ffc4c84ef1de9",
+)
+
+# La arquitectura se elige por separado de la receta y del optimizador de control.
+SPARSE = {
+    "hidden_size": 384,
+    "num_hidden_layers": 10,
+    "num_attention_heads": 6,
+    "num_key_value_heads": 2,
+    "num_experts": 32,
+    "expert_size": 320,
+    "ple_dim": 16,
+    "buckets": 32768,
+    "memory_dim": 16,
+}
 
 # La selección se mantiene explícita para poder reproducir el control con --recipe original.
 TUNED = {
@@ -37,10 +58,11 @@ TUNED = {
 }
 
 
-def plan(batch=40, world=1):
-    if batch < 1 or 500_000 % batch or world < 1 or batch % world:
-        raise ValueError("--lote debe dividir 500.000 y ser múltiplo del número de GPU")
-    steps = 500_000 // batch
+def plan(batch=40, world=1, *, sparse=False):
+    count = SPARSE_ROWS if sparse else SHARD_ROWS
+    if batch < 1 or count % batch or world < 1 or batch % world:
+        raise ValueError(f"--lote debe dividir {count} y ser múltiplo del número de GPU")
+    steps = count // batch
     if steps % 20:
         raise ValueError("Se necesitan pasos múltiplos de 20 para los cinco cortes exactos")
     return batch, steps, {steps * p // 100: p for p in (10, 25, 50, 75, 100)}
@@ -60,14 +82,54 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def row_chunks(start, stop):
+    """Intervalo [start, stop) en orden. Al reanudar, omite grupos ya procesados."""
+    if not 0 <= start < stop <= SPARSE_ROWS:
+        raise ValueError("Prefijo de entrenamiento fuera del plan")
+    for i in range(start // SHARD_ROWS, (stop - 1) // SHARD_ROWS + 1):
+        name = f"data/train-{i:05d}-of-00004.parquet"
+        path = hf_hub_download(DATA, name, repo_type="dataset", revision=REV)
+        if digest(path) != SHARD_HASHES[i]:
+            raise ValueError(f"Parquet incorrecto: {name}")
+        with pq.ParquetFile(path) as file:
+            if file.metadata.num_rows != SHARD_ROWS:
+                raise ValueError(f"Número de filas incorrecto: {name}")
+            offset = i * SHARD_ROWS
+            for group in range(file.num_row_groups):
+                if offset >= stop:
+                    break
+                end = offset + file.metadata.row_group(group).num_rows
+                if end > start:
+                    first, last = max(start, offset), min(stop, end)
+                    table = file.read_row_group(group, columns=["tokens"])
+                    col = table.column(0).slice(first - offset, last - first).combine_chunks()
+                    if (
+                        len(col) != last - first
+                        or col.null_count
+                        or not (col.value_lengths().to_numpy() == T + 1).all()
+                    ):
+                        raise ValueError("Bloques de entrenamiento incompletos")
+                    yield torch.from_numpy(col.flatten().to_numpy().reshape(len(col), T + 1).astype("int32"))
+                offset = end
+
+
 def rows(count):
-    p = hf_hub_download(DATA, "data/train-00000-of-00004.parquet", repo_type="dataset", revision=REV)
-    if digest(p) != "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766":
-        raise ValueError("Parquet incorrecto")
-    col = next(pq.ParquetFile(p).iter_batches(batch_size=count, columns=["tokens"])).column(0)
-    if len(col) != count or col.null_count or not (col.value_lengths().to_numpy() == T + 1).all():
-        raise ValueError("Bloques de entrenamiento incompletos")
-    return torch.from_numpy(col.flatten().to_numpy().reshape(count, T + 1).astype("int32"))
+    """Prefijo pequeño para los pilotos."""
+    return torch.cat(list(row_chunks(0, count)))
+
+
+def training_batches(start, stop, batch):
+    """Pasos en [start, stop). Un lote puede cruzar grupos o ficheros."""
+    pending = None
+    for chunk in row_chunks(start * batch, stop * batch):
+        if pending is not None:
+            chunk = torch.cat((pending, chunk))
+        end = len(chunk) // batch * batch
+        if end:
+            yield from chunk[:end].split(batch)
+        pending = chunk[end:] if end < len(chunk) else None
+    if pending is not None:
+        raise ValueError("Lote final incompleto")
 
 
 def param_counts(model):
@@ -78,10 +140,10 @@ def param_counts(model):
     return total, total - inactive
 
 
-def budget(model, opt, batch=40, micro=None):
+def budget(model, opt, batch=40, micro=None, *, sparse=False):
     c = model.config
     n_total, n_active = param_counts(model)
-    _, steps, _ = plan(batch, opt.world)
+    _, steps, _ = plan(batch, opt.world, sparse=sparse)
     microbatch(batch, opt.world, micro)
     tokens = batch * T * steps
     ptr_total = c.pointer_heads * c.pointer_dim
@@ -115,7 +177,7 @@ def budget(model, opt, batch=40, micro=None):
     }
     flops_6nd_activos = 6 * n_active * tokens
     flops_total = sum(parts.values())
-    if max(flops_6nd_activos, flops_total) > 3 * 10**17 or tokens > 500_000_000:
+    if max(flops_6nd_activos, flops_total) > 3 * 10**17:
         raise ValueError(
             f"Fuera del presupuesto de MiniGolfo: 6ND_act={flops_6nd_activos:.3e}, total={flops_total:.3e}"
         )
@@ -129,7 +191,7 @@ def budget(model, opt, batch=40, micro=None):
     }
 
 
-def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma):
+def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma, sparse=False):
     c = net.config
     return dict(
         arquitectura="qwen-mini-moe",
@@ -188,8 +250,10 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
         max_ratio=opt.max_ratio,
         dataset=DATA,
         revision_datos=REV,
+        filas=steps * batch_size,
+        sha256_parquet=list(SHARD_HASHES[: math.ceil(steps * batch_size / SHARD_ROWS)]),
         codigo={f: digest(Path(__file__).with_name(f)) for f in ("train.py", "modeling_qwen_moe.py", "optim.py")},
-        **budget(net, opt, batch_size, micro),
+        **budget(net, opt, batch_size, micro, sparse=sparse),
     )
 
 
@@ -286,6 +350,7 @@ def train(
     stop=None,
     compile_attn=True,
     gamma=0.001,
+    sparse=False,
     model_cfg=None,
     opt_cfg=None,
     plan_only=False,
@@ -294,7 +359,7 @@ def train(
 ):
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
-    _, steps, cuts = plan(batch_size, world)
+    _, steps, cuts = plan(batch_size, world, sparse=sparse)
     micro = microbatch(batch_size, world, micro)
     stop = steps if stop is None else stop
     if not 1 <= stop <= steps or resume_every < 1 or not 0 <= gamma < math.inf:
@@ -314,6 +379,7 @@ def train(
             cuts=cuts,
             compile_attn=compile_attn,
             gamma=gamma,
+            sparse=sparse,
         )
     if plan_only:
         cfg.update(salida=str(out), hasta=stop, resume_every=resume_every)
@@ -382,7 +448,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         print(json.dumps(cfg), flush=True)
     if world > 1:
         dist.barrier()
-    data = rows(stop * batch_size) if start < stop else None
+    data = training_batches(start, stop, batch_size)
     t0 = time.monotonic() - elapsed
     window = torch.zeros((), device=device)
     window_start = start
@@ -394,7 +460,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             net.zero_grad(set_to_none=True)
             losses = backward_step(
                 forward,
-                data[i * batch_size : step * batch_size],
+                next(data),
                 cfg["micro"],
                 rank,
                 world,
@@ -481,15 +547,18 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--recipe", choices=("original", "tuned"), default="tuned")
+    ap.add_argument(
+        "--sparse", action="store_true", help="10 capas de ancho 384, dos expertos de 32 y 1.680 M tokens"
+    )
     ap.add_argument("--semilla", type=int, default=101)
     ap.add_argument("--lote", type=int, default=40)
     ap.add_argument("--micro", type=int)
     ap.add_argument("--hasta", type=int)
-    ap.add_argument("--num-experts", type=int, default=16)
+    ap.add_argument("--num-experts", type=int)
     ap.add_argument("--top-k", type=int, default=2)
-    ap.add_argument("--expert-size", type=int, default=640)
+    ap.add_argument("--expert-size", type=int)
     ap.add_argument("--adam-only", action="store_true")
-    ap.add_argument("--kv-heads", type=int, default=4)
+    ap.add_argument("--kv-heads", dest="num_key_value_heads", type=int)
     ap.add_argument("--pointer-heads", type=int, default=4)
     ap.add_argument("--pointer-dim", type=int, default=32)
     ap.add_argument("--lr-muon", type=float, default=0.010)
@@ -522,14 +591,15 @@ def main(argv=None):
         if value is not None:
             overrides[key] = value
     model_cfg = {
-        "num_experts": args.num_experts,
+        **(SPARSE if args.sparse else {}),
         "top_k": args.top_k,
-        "expert_size": args.expert_size,
-        "num_key_value_heads": args.kv_heads,
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,
         "aux_loss_coef": overrides.pop("aux", 0.01),
     }
+    for key in ("num_experts", "expert_size", "num_key_value_heads"):
+        if getattr(args, key) is not None:
+            model_cfg[key] = getattr(args, key)
     opt_cfg = {
         "adam_only": args.adam_only,
         "lr_muon": args.lr_muon,
@@ -543,9 +613,12 @@ def main(argv=None):
         "max_ratio": args.max_ratio,
     }
     variant = "adamw" if args.adam_only else "v5"
+    if args.sparse:
+        variant += "-sparse"
     return train(
         args.salida or ROOT / f"resultados/qwen-mini-{variant}-{args.recipe}/s{args.semilla}",
         seed=args.semilla,
+        sparse=args.sparse,
         batch_size=args.lote,
         micro=args.micro,
         stop=args.hasta,
