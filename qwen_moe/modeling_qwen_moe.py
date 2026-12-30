@@ -23,6 +23,7 @@ class QwenMiniConfig(PretrainedConfig):
                     "num_experts": 16,
                     "top_k": 2,
                     "expert_size": 640,
+                    "packed_experts": False,
                     "pointer_heads": 4,
                     "pointer_dim": 32,
                     "buckets": 65536,
@@ -101,6 +102,17 @@ def dispatch_experts(rows, counts, up, gate, down):
     return torch.cat([F.linear(F.silu(F.linear(x, g)) * F.linear(x, u), d) for x, u, g, d in groups if len(x)])
 
 
+def dispatch_packed(rows, counts, gate_up, down):
+    """Dos proyecciones por experto. La vista no concatena pesos ni cambia los grupos de NorMuon."""
+    weights = gate_up.view(len(down), -1, gate_up.size(-1))
+    outputs = []
+    for x, gu, d in zip(rows.split(counts.tolist()), weights.unbind(), down.unbind(), strict=True):
+        if len(x):
+            gate, up = F.linear(x, gu).chunk(2, dim=-1)
+            outputs.append(F.linear(F.silu(gate) * up, d))
+    return torch.cat(outputs)
+
+
 class SparseMoE(nn.Module):
     """Solo expertos enrutados. El sesgo de carga afecta a la selección, no a la mezcla."""
 
@@ -110,8 +122,12 @@ class SparseMoE(nn.Module):
         self.num_experts = c.num_experts
         self.top_k = c.top_k
         self.router = nn.Linear(d, c.num_experts, False)
-        self.w_up = nn.Parameter(torch.empty(c.num_experts, c.expert_size, d))
-        self.w_gate = nn.Parameter(torch.empty_like(self.w_up))
+        # La dimensión inicial enumera matrices individuales, en pares gate/up por experto.
+        if c.packed_experts:
+            self.w_gate_up = nn.Parameter(torch.empty(2 * c.num_experts, c.expert_size, d))
+        else:
+            self.w_up = nn.Parameter(torch.empty(c.num_experts, c.expert_size, d))
+            self.w_gate = nn.Parameter(torch.empty_like(self.w_up))
         self.w_down = nn.Parameter(torch.empty(c.num_experts, d, c.expert_size))
         self.register_buffer("router_bias", torch.zeros(c.num_experts))
         self.register_buffer("_load_counts", torch.zeros(c.num_experts), persistent=False)
@@ -143,7 +159,10 @@ class SparseMoE(nn.Module):
         _, order = flat.sort()
         tokens = order // self.top_k
         rows = x.index_select(0, tokens)
-        y = dispatch_experts(rows, counts, self.w_up, self.w_gate, self.w_down)
+        if hasattr(self, "w_gate_up"):
+            y = dispatch_packed(rows, counts, self.w_gate_up, self.w_down)
+        else:
+            y = dispatch_experts(rows, counts, self.w_up, self.w_gate, self.w_down)
         w = weights.flatten().index_select(0, order).to(y.dtype)
         routed = torch.zeros_like(x).index_add_(0, tokens, (y * w[:, None]).to(x.dtype))
         return routed.view_as(z)
@@ -213,8 +232,11 @@ class QwenMiniLM(PreTrainedModel):
         res_std = 0.02 / (2 * c.num_hidden_layers) ** 0.5
         for layer in self.layers:
             nn.init.normal_(layer.proj.weight, std=res_std)
-            nn.init.normal_(layer.moe.w_gate, std=0.02)
-            nn.init.normal_(layer.moe.w_up, std=0.02)
+            if c.packed_experts:
+                nn.init.normal_(layer.moe.w_gate_up, std=0.02)
+            else:
+                nn.init.normal_(layer.moe.w_gate, std=0.02)
+                nn.init.normal_(layer.moe.w_up, std=0.02)
             nn.init.normal_(layer.moe.w_down, std=res_std)
             nn.init.normal_(layer.moe.router.weight, std=0.02)
         nn.init.zeros_(self.gate.weight)

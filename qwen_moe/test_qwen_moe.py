@@ -16,7 +16,13 @@ import sparse_pilot
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from modeling_qwen_moe import QwenMiniConfig, QwenMiniLM, dispatch_experts, lexical_ids
+from modeling_qwen_moe import (
+    QwenMiniConfig,
+    QwenMiniLM,
+    dispatch_experts,
+    dispatch_packed,
+    lexical_ids,
+)
 from optim import NorMuonV5MoE, distributed_ns, orthogonalize, router_rate, wsd
 from pilot import ARMS
 from sparse_pilot import choose_recipe, require_a100
@@ -24,6 +30,7 @@ from torch.nn.parallel import DistributedDataParallel
 from train import (
     SPARSE_TRIALS,
     TUNED,
+    V2_TRIALS,
     T,
     backward_step,
     budget,
@@ -200,6 +207,43 @@ class QwenMiniTests(unittest.TestCase):
             self.assertLessEqual(max(cfg["flops"], cfg["flops_6nd_activos"]), 3 * 10**17)
         self.assertGreater(sparse["flops"], control["flops"])
 
+    def test_v2_budget_and_recipes(self):
+        with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
+            args = ["--plan", "--v2"]
+            base = main(args)
+            self.assertEqual((base["parametros"], base["activos"]), (201_868_292, 53_232_644))
+            self.assertEqual((base["num_experts"], base["top_k"], base["expert_size"]), (16, 2, 576))
+            self.assertEqual((base["capas"], base["ancho"], base["cabezas"], base["kv_cabezas"]), (12, 512, 8, 4))
+            self.assertEqual((base["tokens"], base["pasos"], base["contexto"]), (864_000_000, 21600, 1000))
+            self.assertEqual(base["checkpoints"], {f"ck_{p:03}": 216 * p for p in (10, 25, 50, 75, 100)})
+            self.assertEqual(
+                [x["filas_repetidas"] for x in base["filas_por_corte"].values()], [0, 0, 0, 148_000, 364_000]
+            )
+            self.assertEqual(base["flops"], 290_894_369_231_030_400)
+            self.assertEqual(base["flops_6nd_activos"], 275_958_026_496_000_000)
+            self.assertEqual(base, main(args + ["--recipe", "balanced_decay"]))
+            self.assertNotEqual(
+                base["salida"], main(["--plan", "--sparse", "--recipe", "balanced_decay"])["salida"]
+            )
+            for name, settings in V2_TRIALS.items():
+                with self.subTest(name=name):
+                    cfg = main(args + ["--recipe", name, "--micro", "40"])
+                    for key, value in settings.items():
+                        field = {"aux": "aux_loss_coef", "gamma": "router_gamma", "taper": "router_taper"}.get(
+                            key, key
+                        )
+                        self.assertEqual(cfg["wsd"][field] if field in cfg["wsd"] else cfg[field], value)
+                    self.assertLessEqual(max(cfg["flops"], cfg["flops_6nd_activos"]), 3 * 10**17)
+                    self.assertEqual(cfg["flops"], sum(cfg["desglose"].values()))
+            control = main(args + ["--adam-only"])
+            self.assertEqual(control["checkpoints"], base["checkpoints"])
+            self.assertEqual(control["desglose"]["normuon_ns"], 0)
+            self.assertLess(main(args + ["--recipe", "ns2"])["flops"], base["flops"])
+            with self.assertRaisesRegex(ValueError, "presupuesto"):
+                main(args + ["--top-k", "3"])
+            with self.assertRaisesRegex(ValueError, "hasta"):
+                main(args + ["--hasta", "21601"])
+
     def test_pilot_hardware(self):
         with patch("torch.cuda.is_available", return_value=False), self.assertRaises(RuntimeError):
             require_a100()
@@ -225,27 +269,28 @@ class QwenMiniTests(unittest.TestCase):
             calls.append((name, seed, block))
             loss = 5 + (delta[block] if name == "higher" else 0)
             if name == "lower":
-                return {"probe_nll": 4.0, "min_experts": 30, "median_peak": 15.0}
-            return {"probe_nll": loss, "min_experts": 32, "median_peak": 2.0}
+                return {"probe_nll": 4.0, "min_experts": 15, "median_peak": 15.0}
+            return {"probe_nll": loss, "min_experts": 16, "median_peak": 2.0}
 
         result = choose_recipe(run, 101)
         self.assertEqual(result["recipe"], "higher")
-        self.assertEqual(len(calls), len(SPARSE_TRIALS) + 4)
+        self.assertEqual(len(calls), len(V2_TRIALS) + 4)
         self.assertEqual(
-            calls[-4:], [("inherited", 202, 1), ("higher", 202, 1), ("inherited", 303, 2), ("higher", 303, 2)]
+            calls[-4:],
+            [("balanced_decay", 202, 1), ("higher", 202, 1), ("balanced_decay", 303, 2), ("higher", 303, 2)],
         )
         delta[2] = 0.001
-        self.assertEqual(choose_recipe(run, 101)["recipe"], "inherited")
+        self.assertEqual(choose_recipe(run, 101)["recipe"], "balanced_decay")
 
     def test_pilot_cache_and_split(self):
         def fake_trial(train, fresh, name, seed, micro):
-            self.assertEqual(list(train), list(range(4000)))
-            start = 4000 + 400 * ((seed - 101) // 101)
+            self.assertEqual(list(train), list(range(8640)))
+            start = 8640 + 400 * ((seed - 101) // 101)
             self.assertEqual(list(fresh), list(range(start, start + 400)))
             return {
                 "arm": name,
                 "seed": seed,
-                "min_experts": 32,
+                "min_experts": 16,
                 "median_peak": 2,
                 "probe_nll": 5 if name == "higher" else 6,
             }
@@ -260,14 +305,19 @@ class QwenMiniTests(unittest.TestCase):
             patch("builtins.print"),
         ):
             sparse_pilot.main()
-            self.assertEqual(trial.call_count, len(SPARSE_TRIALS) + 4)
+            self.assertEqual(trial.call_count, len(V2_TRIALS) + 4)
             self.assertEqual(json.loads((Path(d) / "selection.json").read_text())["recipe"], "higher")
             sparse_pilot.main()
-            data.assert_called_once_with(5200)
-            self.assertEqual(trial.call_count, len(SPARSE_TRIALS) + 4)
-            (Path(d) / "higher-s303.json").unlink()
+            data.assert_called_once_with(9840)
+            self.assertEqual(trial.call_count, len(V2_TRIALS) + 4)
+            with patch("sys.argv", ["sparse_pilot.py", "--salida", d, "--reuse-only"]):
+                sparse_pilot.main()
+                (Path(d) / "higher-s303.json").unlink()
+                with self.assertRaisesRegex(ValueError, "Falta"):
+                    sparse_pilot.main()
+                self.assertEqual(trial.call_count, len(V2_TRIALS) + 4)
             sparse_pilot.main()
-            self.assertEqual(trial.call_count, len(SPARSE_TRIALS) + 5)
+            self.assertEqual(trial.call_count, len(V2_TRIALS) + 5)
             with (
                 patch("sys.argv", ["sparse_pilot.py", "--salida", d, "--micro", "10"]),
                 self.assertRaisesRegex(ValueError, "incompatibles"),
@@ -434,6 +484,44 @@ class QwenMiniTests(unittest.TestCase):
         actual = torch.autograd.grad(result, (x, up, gate, down), dy)
         reference = torch.autograd.grad(expected, (x, up, gate, down), dy)
         torch.testing.assert_close(actual, reference, rtol=1e-11, atol=1e-11)
+
+    def test_packed_dispatch_and_normuon(self):
+        counts = torch.tensor([1, 0, 79, 159])
+        x, up, gate, down = [
+            torch.randn(*shape, dtype=torch.float64, requires_grad=True)
+            for shape in ((239, 8), (4, 6, 8), (4, 6, 8), (4, 8, 6))
+        ]
+        gu = torch.stack((gate, up), dim=1).flatten(0, 1)
+        result = dispatch_packed(x, counts, gu, down)
+        expected = dispatch_experts(x, counts, up, gate, down)
+        torch.testing.assert_close(result, expected)
+        dy = torch.randn_like(result)
+        args = (x, up, gate, down)
+        torch.testing.assert_close(torch.autograd.grad(result, args, dy), torch.autograd.grad(expected, args, dy))
+
+        cfg = copy.deepcopy(self.cfg)
+        cfg.packed_experts = True
+        packed = QwenMiniLM(cfg)
+        state = self.model.state_dict()
+        for i in range(len(packed.layers)):
+            prefix = f"layers.{i}.moe."
+            state[prefix + "w_gate_up"] = torch.stack(
+                [state.pop(prefix + "w_gate"), state.pop(prefix + "w_up")], 1
+            ).flatten(0, 1)
+        packed.load_state_dict(state)
+        opts = [NorMuonV5MoE(net) for net in (self.model, packed)]
+        self.assertEqual(opts[0].costs(), opts[1].costs())
+        for net, opt in zip((self.model, packed), opts):
+            net(self.ids, labels=self.ids).loss.backward()
+            opt.step(0, 21600)
+        for a, b in zip(self.model.layers, packed.layers):
+            torch.testing.assert_close(b.moe.w_gate_up[0::2], a.moe.w_gate)
+            torch.testing.assert_close(b.moe.w_gate_up[1::2], a.moe.w_up)
+        torch.testing.assert_close(packed(self.ids).logits, self.model(self.ids).logits)
+        with tempfile.TemporaryDirectory() as d:
+            packed.save_pretrained(d)
+            restored = QwenMiniLM.from_pretrained(d)
+            torch.testing.assert_close(restored(self.ids).logits, packed(self.ids).logits)
 
     def test_aux_gradient_and_router_counts(self):
         moe = self.model.layers[0].moe
@@ -691,17 +779,19 @@ class QwenMiniTests(unittest.TestCase):
     def test_cuda_bf16_experts(self):
         # Formas de Colab, con una partición vacía y tamaños no alineados.
         counts = torch.tensor([0, 1, 7499] + [2500] * 13, device="cuda")
-        x = torch.randn(40000, 768, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        up = torch.empty(16, 640, 768, device="cuda").normal_(std=0.02).requires_grad_()
-        gate = torch.empty_like(up).normal_(std=0.02).requires_grad_()
-        down = torch.empty(16, 768, 640, device="cuda").normal_(std=0.02).requires_grad_()
+        x = torch.randn(40000, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        gu = torch.empty(32, 576, 512, device="cuda").normal_(std=0.02).requires_grad_()
+        down = torch.empty(16, 512, 576, device="cuda").normal_(std=0.02).requires_grad_()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            y = dispatch_experts(x, counts, up, gate, down)
+            y = dispatch_packed(x, counts, gu, down)
+            with torch.no_grad():
+                reference = dispatch_experts(x, counts, gu[1::2], gu[0::2], down)
         self.assertEqual(y.dtype, torch.bfloat16)
+        torch.testing.assert_close(y, reference, rtol=0.02, atol=0.002)
         y.float().square().mean().backward()
-        for p in (x, up, gate, down):
+        for p in (x, gu, down):
             self.assertTrue(p.grad.isfinite().all())
-        for p in (up, gate, down):
+        for p in (gu[0::2], gu[1::2], down):
             self.assertFalse(p.grad[0].any())
             self.assertTrue(p.grad[1:].any())
 

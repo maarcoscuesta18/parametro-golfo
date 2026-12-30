@@ -144,7 +144,7 @@ class NorMuonV5MoE:
 
         self.groups, adam = {}, {}
         for name, p in model.named_parameters():
-            expert = name.endswith(("moe.w_up", "moe.w_gate", "moe.w_down"))
+            expert = name.endswith(("moe.w_up", "moe.w_gate", "moe.w_gate_up", "moe.w_down"))
             router = name.endswith("moe.router.weight")
             trunk = name.startswith("layers.") and p.ndim == 2 and not router and ".ple_" not in name
             if expert and not adam_only:

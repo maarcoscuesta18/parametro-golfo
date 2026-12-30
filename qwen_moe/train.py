@@ -28,6 +28,7 @@ REV = "afaac338583a34e7437504a26f2bfb12f7424285"
 T = 1000
 SHARD_ROWS = 500_000
 SPARSE_ROWS = 1_680_000
+V2_ROWS = 864_000
 SHARD = "data/train-00000-of-00004.parquet"
 SHARD_SHA256 = "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766"
 
@@ -42,6 +43,17 @@ SPARSE = {
     "ple_dim": 16,
     "buckets": 32768,
     "memory_dim": 16,
+}
+
+V2 = {
+    **SPARSE,
+    "hidden_size": 512,
+    "num_hidden_layers": 12,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 4,
+    "num_experts": 16,
+    "expert_size": 576,
+    "packed_experts": True,
 }
 
 # La selección se mantiene explícita para poder reproducir el control con --recipe original.
@@ -70,8 +82,22 @@ SPARSE_TRIALS = {
 }
 
 
-def plan(batch=40, world=1, *, sparse=False):
-    count = SPARSE_ROWS if sparse else SHARD_ROWS
+# Punto de partida de V2: la receta seleccionada en la A100 para la versión dispersa.
+BALANCED = TUNED | SPARSE_TRIALS["balanced_decay"]
+V2_TRIALS = {
+    "balanced_decay": BALANCED,
+    "lower": BALANCED | {"lr_experts": 0.010},
+    "higher": BALANCED | {"lr_experts": 0.015},
+    "router": BALANCED | {"aux": 0.005},
+    "memory": BALANCED | {"lr_ple": 0.0042, "lr_lexical": 0.010},
+    "trunk": BALANCED | {"lr_muon": 0.008},
+    "cooldown": BALANCED | {"cooldown": 0.25},
+    "ns2": BALANCED | {"ns_experts": 2},
+}
+
+
+def plan(batch=40, world=1, *, profile="base"):
+    count = {"base": SHARD_ROWS, "sparse": SPARSE_ROWS, "v2": V2_ROWS}[profile]
     if batch < 1 or count % batch or world < 1 or batch % world:
         raise ValueError(f"--lote debe dividir {count} y ser múltiplo del número de GPU")
     steps = count // batch
@@ -157,10 +183,10 @@ def param_counts(model):
     return total, total - inactive
 
 
-def budget(model, opt, batch=40, micro=None, *, sparse=False):
+def budget(model, opt, batch=40, micro=None, *, profile="base"):
     c = model.config
     n_total, n_active = param_counts(model)
-    _, steps, _ = plan(batch, opt.world, sparse=sparse)
+    _, steps, _ = plan(batch, opt.world, profile=profile)
     microbatch(batch, opt.world, micro)
     tokens = batch * T * steps
     ptr_total = c.pointer_heads * c.pointer_dim
@@ -208,10 +234,10 @@ def budget(model, opt, batch=40, micro=None, *, sparse=False):
     }
 
 
-def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma, sparse=False):
+def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma, profile="base"):
     c = net.config
     return dict(
-        arquitectura="qwen-mini-moe",
+        arquitectura="qwen-mini-moe-v2" if profile == "v2" else "qwen-mini-moe",
         etapa="minigolfo",
         semilla=seed,
         lote=batch_size,
@@ -273,7 +299,7 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
         parquet=SHARD,
         sha256_parquet=[SHARD_SHA256],
         codigo={f: digest(Path(__file__).with_name(f)) for f in ("train.py", "modeling_qwen_moe.py", "optim.py")},
-        **budget(net, opt, batch_size, micro, sparse=sparse),
+        **budget(net, opt, batch_size, micro, profile=profile),
     )
 
 
@@ -370,7 +396,7 @@ def train(
     stop=None,
     compile_attn=True,
     gamma=0.001,
-    sparse=False,
+    profile="base",
     model_cfg=None,
     opt_cfg=None,
     plan_only=False,
@@ -379,7 +405,7 @@ def train(
 ):
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
-    _, steps, cuts = plan(batch_size, world, sparse=sparse)
+    _, steps, cuts = plan(batch_size, world, profile=profile)
     micro = microbatch(batch_size, world, micro)
     stop = steps if stop is None else stop
     if not 1 <= stop <= steps or resume_every < 1 or not 0 <= gamma < math.inf:
@@ -399,7 +425,7 @@ def train(
             cuts=cuts,
             compile_attn=compile_attn,
             gamma=gamma,
-            sparse=sparse,
+            profile=profile,
         )
     if plan_only:
         cfg.update(salida=str(out), hasta=stop, resume_every=resume_every)
@@ -567,10 +593,23 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--recipe", choices=("original", "tuned", *SPARSE_TRIALS), default="tuned")
-    ap.add_argument(
-        "--sparse", action="store_true", help="10 capas de ancho 384, dos expertos de 32 y 1.680 M tokens"
+    ap.add_argument("--recipe", choices=("original", "tuned", *sorted(SPARSE_TRIALS.keys() | V2_TRIALS.keys())))
+    profiles = ap.add_mutually_exclusive_group()
+    profiles.add_argument(
+        "--sparse",
+        dest="profile",
+        action="store_const",
+        const="sparse",
+        help="10 capas de ancho 384, dos expertos de 32 y 1.680 M tokens",
     )
+    profiles.add_argument(
+        "--v2",
+        dest="profile",
+        action="store_const",
+        const="v2",
+        help="12 capas de ancho 512, dos expertos de 16 y 864 M tokens",
+    )
+    ap.set_defaults(profile="base")
     ap.add_argument("--semilla", type=int, default=101)
     ap.add_argument("--lote", type=int, default=40)
     ap.add_argument("--micro", type=int)
@@ -592,7 +631,7 @@ def main(argv=None):
     ap.add_argument("--router-taper", dest="taper", action=argparse.BooleanOptionalAction)
     ap.add_argument("--wd-muon", type=float)
     ap.add_argument("--ns-trunk", type=int, default=5)
-    ap.add_argument("--ns-experts", type=int, default=3)
+    ap.add_argument("--ns-experts", type=int)
     ap.add_argument("--strength", type=float, default=0.25)
     ap.add_argument("--beta2", type=float)
     ap.add_argument("--adapt", type=float, default=0.05)
@@ -606,11 +645,17 @@ def main(argv=None):
     ap.add_argument("--resume-every", type=int, default=1250)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
-    overrides = {} if args.recipe == "original" else TUNED.copy()
-    if args.recipe in SPARSE_TRIALS:
-        if not args.sparse:
-            raise ValueError("Esta receta requiere --sparse")
-        overrides.update(SPARSE_TRIALS[args.recipe])
+    args.recipe = args.recipe or ("balanced_decay" if args.profile == "v2" else "tuned")
+    if args.profile == "v2":
+        if args.recipe not in V2_TRIALS:
+            raise ValueError("Receta incompatible con --v2")
+        overrides = V2_TRIALS[args.recipe].copy()
+    elif args.recipe in ("original", "tuned"):
+        overrides = {} if args.recipe == "original" else TUNED.copy()
+    elif args.profile == "sparse" and args.recipe in SPARSE_TRIALS:
+        overrides = TUNED | SPARSE_TRIALS[args.recipe]
+    else:
+        raise ValueError("Receta incompatible con el perfil seleccionado")
     gamma = overrides.pop("gamma", 0.001)
     for key in (
         "lr_muon",
@@ -623,13 +668,14 @@ def main(argv=None):
         "cooldown",
         "taper",
         "beta2",
+        "ns_experts",
         "aux",
     ):
         value = getattr(args, key)
         if value is not None:
             overrides[key] = value
     model_cfg = {
-        **(SPARSE if args.sparse else {}),
+        **{"base": {}, "sparse": SPARSE, "v2": V2}[args.profile],
         "top_k": args.top_k,
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,
@@ -641,7 +687,6 @@ def main(argv=None):
     opt_cfg = {
         "adam_only": args.adam_only,
         "ns_trunk": args.ns_trunk,
-        "ns_experts": args.ns_experts,
         "strength": args.strength,
         **overrides,
         "adapt": args.adapt,
@@ -649,12 +694,12 @@ def main(argv=None):
         "max_ratio": args.max_ratio,
     }
     variant = "adamw" if args.adam_only else "v5"
-    if args.sparse:
-        variant += "-sparse"
+    if args.profile != "base":
+        variant += "-" + args.profile
     return train(
         args.salida or ROOT / f"resultados/qwen-mini-{variant}-{args.recipe}/s{args.semilla}",
         seed=args.semilla,
-        sparse=args.sparse,
+        profile=args.profile,
         batch_size=args.lote,
         micro=args.micro,
         stop=args.hasta,
