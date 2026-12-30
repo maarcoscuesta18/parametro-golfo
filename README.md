@@ -35,7 +35,7 @@ BPB ponderado = 0,40 × ES + 0,20 × CA + 0,20 × GL + 0,20 × EU
 ```
 
 - **El límite es el cómputo.** Los 100 M son orientativos. Un Transformer denso se aproxima por 6 × N × D (parámetros por tokens). Otras arquitecturas documentan las operaciones ejecutadas, incluidas las repeticiones de bloques y los expertos activos. No hay descuentos por cuantización.
-- **Datos comunes.** Todos entrenan con el [mismo dataset](#datos), en el mismo orden y con el mismo tokenizador, y cada ejecución consume el prefijo que corresponda a su presupuesto.
+- **Datos comunes.** Todos entrenan con el [mismo dataset](#datos), en el mismo orden y con el mismo tokenizador, Minigolfo usa como máximo las primeras 500.000 filas y Golfo las 2.000.000, en orden y sin barajar. Si sobran FLOPs, se vuelve a empezar desde la primera fila y se declaran las filas repetidas.
 - **Ventana de contexto.** En Minigolfo y Golfo debe mantenerse fija en **1.000 tokens**, tanto al entrenar como al evaluar cada checkpoint.
 - **Checkpoints** al 10, 25, 50, 75 y 100 % del cómputo, con el BPB de cada lengua. El agregado sale de `bits_per_byte`, sin volver a ponderar por bytes.
 - **COPA e IberoBench** no entran en la métrica principal. Si se ejecutan, van en zero-shot sobre el checkpoint final y se publican la semilla, las tareas, las plantillas y la versión.
@@ -48,7 +48,7 @@ La [clasificación de minigolfo](leaderboard/LEADERBOARD.md) recoge la mejor mar
 
 ## Datos
 
-Se entrena con [**rubenfb23/parametro-golfo-train**](https://huggingface.co/datasets/rubenfb23/parametro-golfo-train), que ya viene tokenizado y en orden. Cada fila contiene 1.001 tokens. Los primeros 1.000 son la entrada y los últimos 1.000, el objetivo. El minigolfo son las primeras 500.000 filas y el golfo las 2.000.000, siempre sin barajar. Fija la revisión para que todos usen exactamente los mismos datos.
+Se entrena con [**rubenfb23/parametro-golfo-train**](https://huggingface.co/datasets/rubenfb23/parametro-golfo-train), que ya viene tokenizado y en orden. Cada fila contiene 1.001 tokens. Los primeros 1.000 son la entrada y los últimos 1.000, el objetivo. El minigolfo son como máximo las primeras 500.000 filas y el golfo las 2.000.000, siempre sin barajar. Un modelo al que le sobren FLOPs vuelve a empezar desde la primera fila en lugar de leer filas nuevas, para que Minigolfo mantenga la misma proporción entre datos y cómputo que Golfo. Fija la revisión para que todos usen exactamente los mismos datos.
 
 ```python
 from datasets import load_dataset

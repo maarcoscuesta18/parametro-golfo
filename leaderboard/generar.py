@@ -11,7 +11,7 @@ import json
 import sys
 from pathlib import Path
 
-from comun import RAIZ, SEMANA, comprobar
+from comun import RAIZ, SEMANA, comprobar, datos_ampliados
 from historico import URL, aceptados, clasificacion
 from imagen import discord
 from propuestas import incorporar, propuestas
@@ -21,6 +21,8 @@ CABECERA = """# Leaderboard de minigolfo
 Mejor marca histórica por persona. Cuenta el BPB ponderado del último checkpoint en el examen v1.2. Cuanto más bajo, mejor. La referencia queda fuera del ranking. [Cómo participar](README.md).
 
 «Δ base» es la diferencia con el envío sobre el que parte cada uno, así que mide lo que aportan sus cambios. «Sin verificar» indica que el BPB se calculó con los datos publicados. «Verificado» indica que el equipo ha reproducido y confirmado el resultado. El baseline tiene una sola semilla y todavía no sabemos qué diferencia de BPB se debe al azar.
+
+«Datos ampliados» indica que el envío usó más de 500.000 filas distintas. Sigue visible, pero queda fuera del ranking.
 """
 
 
@@ -35,6 +37,12 @@ def celda(texto, largo=160):
     for c in "\\`*_[]<>|":
         texto = texto.replace(c, "\\" + c)
     return texto.replace("@", "@​")
+
+
+def cumplen_reglas(envios):
+    """Quita los envíos que el equipo ha apuntado en excluidos.json por incumplir las reglas."""
+    excluidos = json.loads((RAIZ / "excluidos.json").read_text(encoding="utf-8"))
+    return {k: d for k, d in envios.items() if str(d.get("pr")) not in excluidos}
 
 
 def cargar():
@@ -66,7 +74,10 @@ def id_marca(d):
 def estado(d, verificados):
     if d["referencia"]:
         return "—"
-    texto = "Verificado" if "pr" in d and id_marca(d) in verificados else "Sin verificar"
+    if datos_ampliados(d):
+        texto = "Datos ampliados"
+    else:
+        texto = "Verificado" if "pr" in d and id_marca(d) in verificados else "Sin verificar"
     if d.get("cortes", 5) < 5:
         texto += f" ({d['cortes']}/5 cortes)"
     return texto
@@ -110,9 +121,12 @@ def generar(envios, verificados):
             enlace = f"[{d['nombre']}]({URL}/pull/{d['pr']})" if "pr" in d else d["nombre"]
             partes.append(f"| {puesto} | [{autor}](https://github.com/{autor}) | {enlace} | "
                           f"**{num(d['ponderado'])}** | {num(mejora, 2, True)} % | {estado(d, verificados)} |")
-        partes += ["", "## Todos los envíos", "", tabla([d for d in envios.values() if not d["referencia"]], envios, verificados), ""]
     else:
-        partes += ["Todavía no hay marcas válidas.", ""]
+        partes += ["Todavía no hay marcas válidas."]
+    enviados = [d for d in envios.values() if not d["referencia"]]
+    if enviados:
+        partes += ["", "## Todos los envíos", "", tabla(enviados, envios, verificados)]
+    partes += [""]
     partes += ["## Referencia", "", tabla(referencias, envios, verificados), ""]
     return "\n".join(partes)
 
@@ -132,7 +146,7 @@ def main():
     envios, fallos = cargar()
     if fallos:
         sys.exit("No se genera la tabla.\n" + "\n".join(fallos))
-    envios = incorporar(aceptados(envios), propuestas())
+    envios = cumplen_reglas(incorporar(aceptados(envios), propuestas()))
     for d in envios.values():
         if not d["referencia"]:
             print(id_marca(d))

@@ -3,7 +3,7 @@ import json
 import subprocess
 from functools import cache
 
-from comun import CORTES, PESOS, PRESUPUESTO, RAIZ, REVISION_DATOS, leer, puntuar
+from comun import CORTES, PESOS, PRESUPUESTO, RAIZ, REVISION_DATOS, datos_ampliados, leer, puntuar
 
 REPO = "cervanteslabs/parametro-golfo"
 URL = f"https://github.com/{REPO}"
@@ -66,7 +66,7 @@ def aceptados(envios):
 def clasificacion(envios):
     mejores = {}
     for d in sorted(envios.values(), key=lambda e: (e["ponderado"], e["clave"])):
-        if d["referencia"]:
+        if d["referencia"] or datos_ampliados(d):
             continue
         for autor in d["autores"]:
             login = autor.strip().removeprefix("@")

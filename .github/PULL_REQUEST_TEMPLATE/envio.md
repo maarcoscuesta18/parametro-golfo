@@ -19,6 +19,7 @@ Base: <!-- baseline o SEMANA/nombre -->
 - Código (commit):
 - Pesos (Hugging Face):
 - Comando de entrenamiento:
+- Filas repetidas (0 si no pasas de 500.000 filas):
 
 ## Resultados
 
@@ -36,5 +37,5 @@ Base: <!-- baseline o SEMANA/nombre -->
 
 - [ ] `python leaderboard/generar.py --comprobar` da el envío por válido.
 - [ ] La PR solo añade mi carpeta.
-- [ ] He usado el dataset común en su orden y no he usado el examen para entrenar.
+- [ ] He usado como máximo las primeras 500.000 filas del dataset común, en orden, y no he usado el examen para entrenar.
 - [ ] Los pesos son públicos.

@@ -15,7 +15,7 @@ import json
 import sys
 from pathlib import Path
 
-from comun import CORTES, NOMBRE, PENDIENTE, RAIZ, SEMANA, puntuar
+from comun import CORTES, NOMBRE, PENDIENTE, RAIZ, SEMANA, datos_ampliados, puntuar
 
 
 def filtrar(r):
@@ -73,6 +73,7 @@ def main():
         "pesos": {"repo": PENDIENTE, "revision": PENDIENTE},
         "parametros": {"totales": r.get("parametros", PENDIENTE), "activos": r.get("parametros", PENDIENTE)},
         "tokens": r.get("tokens", PENDIENTE),
+        "filas_repetidas": 0 if "tokens" in r and not datos_ampliados(r) else PENDIENTE,
         "flops": r.get("flops_6nd", PENDIENTE),
         "como_se_cuentan_los_flops": "6ND" if "flops_6nd" in r else PENDIENTE,
         "semilla": r.get("semilla", PENDIENTE),
