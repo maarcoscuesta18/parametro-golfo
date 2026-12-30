@@ -16,7 +16,7 @@ import torch
 import torch.distributed as dist
 from huggingface_hub import hf_hub_download
 from modeling_qwen_moe import QwenMiniConfig, QwenMiniLM
-from optim import NorMuonV5MoE
+from optim import NorMuonV5MoE, router_rate, wsd
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.parallel import DistributedDataParallel
 from transformers import PreTrainedTokenizerFast
@@ -26,6 +26,15 @@ TOKENIZER = ROOT / "tokenizer/spanislm-16k-baseline/tokenizer.json"
 DATA = "rubenfb23/parametro-golfo-train"
 REV = "afaac338583a34e7437504a26f2bfb12f7424285"
 T = 1000
+
+# La selección se mantiene explícita para poder reproducir el control con --recipe original.
+TUNED = {
+    "lr_experts": 0.0125,
+    "warmup": 0.01,
+    "taper": True,
+    "gamma": 0.003,
+    "aux": 0.003,
+}
 
 
 def plan(batch=40, world=1):
@@ -150,13 +159,23 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
         aux_loss_coef=c.aux_loss_coef,
         router_gamma=gamma,
         optimizador="adamw" if opt.adam_only else "normuon-v5-adamw",
-        wsd={"warmup": 0.02, "estable": 0.78, "caida": "1-sqrt", "final": 0.03},
+        wsd={
+            "warmup": opt.warmup,
+            "estable": 1 - opt.warmup - opt.cooldown,
+            "cooldown": opt.cooldown,
+            "caida": "1-sqrt",
+            "final": 0.03,
+        },
+        router_taper=opt.taper,
         clip=1.0,
         ema_min=0.005,
         adamw=[
             {"lr": g["peak"], "wd": g["weight_decay"], "betas": list(g["betas"])} for g in opt.adam.param_groups
         ],
         lr_muon=opt.lr_muon,
+        lr_experts=opt.lr_experts,
+        lr_ple=opt.lr_ple,
+        lr_lexical=opt.lr_lexical,
         wd_muon=opt.wd_muon,
         ns_trunk=opt.ns_trunk,
         ns_experts=opt.ns_experts,
@@ -365,6 +384,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         dist.barrier()
     data = rows(stop * batch_size) if start < stop else None
     t0 = time.monotonic() - elapsed
+    window = torch.zeros((), device=device)
+    window_start = start
     with log.open("a", buffering=1, encoding="utf-8") if main_rank else contextlib.nullcontext() as stream:
         for i in range(start, stop):
             step = i + 1
@@ -383,14 +404,16 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             )
             grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True)
             lr = opt.step(i, steps)
-            gamma = cfg["router_gamma"] if step <= steps * 9 // 10 else 0.0
+            gamma = router_rate(step, steps, cfg["router_gamma"], opt.taper, opt.cooldown)
             stats = sync_router(net, world, gamma, logging and main_rank)
+            window.add_(losses[0])
             if main_rank:
                 torch._foreach_lerp_(list(ema.values()), params, max(1.0 / step, 0.005))
             if logging:
                 peak = torch.tensor(torch.cuda.max_memory_allocated(), device=device)
                 if world > 1:
                     dist.all_reduce(losses)
+                    dist.all_reduce(window)
                     dist.all_reduce(peak, op=dist.ReduceOp.MAX)
                 if main_rank:
                     torch.cuda.synchronize()
@@ -400,9 +423,15 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                         paso=step,
                         tokens=step * batch_size * T,
                         perdida=nll,
+                        perdida_media=window.item() / (step - window_start),
+                        pasos_media=step - window_start,
                         perdida_aux=aux,
                         grad=grad.item(),
                         lr=lr,
+                        lr_experts=lr
+                        if opt.adam_only
+                        else opt.lr_experts * wsd(i, steps, opt.warmup, opt.cooldown),
+                        router_gamma=gamma,
                         segundos=elapsed,
                         vram_gib=peak.item() / 2**30,
                         **stats,
@@ -410,6 +439,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                     print(json.dumps(rec, allow_nan=False), file=stream)
                     del rec["asignaciones_por_capa"]
                     print(json.dumps(rec, allow_nan=False), flush=True)
+                window.zero_()
+                window_start = step
             if save:
                 if main_rank:
                     name = f"ck_{cuts[step]:03d}" if step in cuts else None
@@ -449,6 +480,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
+    ap.add_argument("--recipe", choices=("original", "tuned"), default="tuned")
     ap.add_argument("--semilla", type=int, default=101)
     ap.add_argument("--lote", type=int, default=40)
     ap.add_argument("--micro", type=int)
@@ -461,14 +493,20 @@ def main(argv=None):
     ap.add_argument("--pointer-heads", type=int, default=4)
     ap.add_argument("--pointer-dim", type=int, default=32)
     ap.add_argument("--lr-muon", type=float, default=0.010)
+    ap.add_argument("--lr-experts", type=float)
+    ap.add_argument("--lr-ple", type=float)
+    ap.add_argument("--lr-lexical", type=float)
+    ap.add_argument("--warmup", type=float)
+    ap.add_argument("--cooldown", type=float)
+    ap.add_argument("--router-taper", dest="taper", action=argparse.BooleanOptionalAction)
     ap.add_argument("--wd-muon", type=float, default=0.02)
     ap.add_argument("--ns-trunk", type=int, default=5)
     ap.add_argument("--ns-experts", type=int, default=3)
     ap.add_argument("--strength", type=float, default=0.25)
     ap.add_argument("--beta2", type=float)
     ap.add_argument("--adapt", type=float, default=0.05)
-    ap.add_argument("--router-gamma", type=float, default=0.001)
-    ap.add_argument("--aux-loss", type=float, default=0.01)
+    ap.add_argument("--router-gamma", type=float)
+    ap.add_argument("--aux-loss", dest="aux", type=float)
     ap.add_argument("--sin-compilar", action="store_true")
     ap.add_argument("--plan", action="store_true")
     ap.add_argument("--salida", type=Path)
@@ -477,6 +515,12 @@ def main(argv=None):
     ap.add_argument("--resume-every", type=int, default=1250)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
+    overrides = TUNED.copy() if args.recipe == "tuned" else {}
+    gamma = overrides.pop("gamma", 0.001)
+    for key in ("lr_experts", "lr_ple", "lr_lexical", "warmup", "cooldown", "taper", "beta2", "aux"):
+        value = getattr(args, key)
+        if value is not None:
+            overrides[key] = value
     model_cfg = {
         "num_experts": args.num_experts,
         "top_k": args.top_k,
@@ -484,7 +528,7 @@ def main(argv=None):
         "num_key_value_heads": args.kv_heads,
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,
-        "aux_loss_coef": args.aux_loss,
+        "aux_loss_coef": overrides.pop("aux", 0.01),
     }
     opt_cfg = {
         "adam_only": args.adam_only,
@@ -493,20 +537,20 @@ def main(argv=None):
         "ns_trunk": args.ns_trunk,
         "ns_experts": args.ns_experts,
         "strength": args.strength,
-        "beta2": args.beta2,
+        **overrides,
         "adapt": args.adapt,
         "refine": bool(args.refine),
         "max_ratio": args.max_ratio,
     }
     variant = "adamw" if args.adam_only else "v5"
     return train(
-        args.salida or ROOT / f"resultados/qwen-mini-{variant}/s{args.semilla}",
+        args.salida or ROOT / f"resultados/qwen-mini-{variant}-{args.recipe}/s{args.semilla}",
         seed=args.semilla,
         batch_size=args.lote,
         micro=args.micro,
         stop=args.hasta,
         compile_attn=not args.sin_compilar,
-        gamma=args.router_gamma,
+        gamma=gamma if args.router_gamma is None else args.router_gamma,
         model_cfg=model_cfg,
         opt_cfg=opt_cfg,
         plan_only=args.plan,

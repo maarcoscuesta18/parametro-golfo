@@ -14,9 +14,11 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from modeling_qwen_moe import QwenMiniConfig, QwenMiniLM, dispatch_experts, lexical_ids
-from optim import NorMuonV5MoE, distributed_ns, orthogonalize, wsd
+from optim import NorMuonV5MoE, distributed_ns, orthogonalize, router_rate, wsd
+from pilot import ARMS
 from torch.nn.parallel import DistributedDataParallel
 from train import (
+    TUNED,
     T,
     backward_step,
     budget,
@@ -173,6 +175,11 @@ class QwenMiniTests(unittest.TestCase):
             "beta2": [-0.01, 1],
             "max-ratio": [1.01],
             "lr-muon": [0, "nan"],
+            "lr-experts": [0, "nan"],
+            "lr-ple": [-1, "inf"],
+            "lr-lexical": [-1, "nan"],
+            "warmup": [0, 1, "nan"],
+            "cooldown": [0, 1, "inf"],
             "wd-muon": [-1],
             "router-gamma": ["inf"],
             "resume-every": [0],
@@ -323,6 +330,54 @@ class QwenMiniTests(unittest.TestCase):
             self.assertFalse(torch.equal(net.layers[0].moe.w_gate, old))
             for group in opt.adam.param_groups:
                 self.assertAlmostEqual(group["lr"], group["peak"] * 0.004)
+
+    def test_schedule_and_router_endpoints(self):
+        for i, expected in [(0, 0.008), (124, 1), (8749, 1), (12499, 0.03)]:
+            self.assertAlmostEqual(wsd(i, 12500, 0.01, 0.30), expected)
+        for step, expected in [(8750, 0.001), (10625, 0.0005), (12500, 0.0)]:
+            self.assertAlmostEqual(router_rate(step, 12500, 0.001, True, 0.30), expected)
+        self.assertEqual(router_rate(11250, 12500, 0.001, False, 0.20), 0.001)
+        self.assertEqual(router_rate(11251, 12500, 0.001, False, 0.20), 0.0)
+
+    def test_expert_scale_is_independent(self):
+        # Con el mismo gradiente se escalan el paso y su decaimiento, sin tocar el tronco.
+        original, slower = copy.deepcopy(self.model), copy.deepcopy(self.model)
+        for a, b in zip(original.parameters(), slower.parameters(), strict=True):
+            a.grad = b.grad = torch.randn_like(a)
+        for net, lr in [(original, 0.01), (slower, 0.005)]:
+            opt = NorMuonV5MoE(net, lr_experts=lr)
+            self.assertAlmostEqual(opt.step(249, 12500), 0.01)
+        for (name, p), a, b in zip(
+            self.model.named_parameters(), original.parameters(), slower.parameters(), strict=True
+        ):
+            expected = (a + p) / 2 if ".moe.w_" in name else a
+            torch.testing.assert_close(b, expected, rtol=1e-5, atol=1e-7)
+
+    def test_memory_lr_and_cli(self):
+        opt = NorMuonV5MoE(self.model, lr_ple=0.0042, lr_lexical=0.010)
+        rates = {id(p): g["peak"] for g in opt.adam.param_groups for p in g["params"]}
+        self.assertEqual(rates[id(self.model.ple.weight)], 0.0042)
+        self.assertEqual(rates[id(self.model.lexical.weight)], 0.010)
+        self.assertEqual(rates[id(self.model.tokens.weight)], 0.007)
+        with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
+            base = main(["--plan", "--recipe", "original"])
+            tuned = main(["--plan"])
+            custom = main(["--plan", "--lr-experts", ".009", "--aux-loss", ".006", "--no-router-taper"])
+        self.assertEqual(base["lr_experts"], base["lr_muon"])
+        self.assertFalse(base["router_taper"])
+        self.assertEqual(base["wsd"]["cooldown"], 0.2)
+        self.assertEqual(tuned["flops"], base["flops"])
+        self.assertEqual(TUNED, ARMS["hybrid"])
+        self.assertTrue(tuned["router_taper"])
+        self.assertEqual(tuned["router_gamma"], 0.003)
+        self.assertEqual(tuned["lr_experts"], 0.0125)
+        self.assertEqual(tuned["wsd"]["warmup"], 0.01)
+        self.assertEqual(tuned["wsd"]["cooldown"], 0.2)
+        self.assertEqual(tuned["aux_loss_coef"], 0.003)
+        self.assertNotEqual(tuned["salida"], base["salida"])
+        self.assertEqual(custom["lr_experts"], 0.009)
+        self.assertEqual(custom["aux_loss_coef"], 0.006)
+        self.assertFalse(custom["router_taper"])
 
     def test_ddp_accumulation(self):
         batch = torch.cat([self.ids, self.ids.flip(1)])

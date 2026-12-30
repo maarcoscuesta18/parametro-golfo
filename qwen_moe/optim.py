@@ -6,12 +6,20 @@ import torch
 import torch.distributed as dist
 
 
-def wsd(i, steps):
-    """Paso de base cero. 2 % de subida, 78 % estable, 20 % de caída 1-sqrt."""
-    if not 0 <= i < steps:
-        raise ValueError("Paso fuera del plan")
+def wsd(i, steps, warmup=0.02, cooldown=0.20):
+    """Paso de base cero. Subida lineal, meseta y caída 1-sqrt al 3 %."""
+    if not 0 <= i < steps or not 0 < warmup < 1 or not 0 < cooldown <= 1 - warmup:
+        raise ValueError("Paso o fracciones WSD fuera del plan")
     progress = (i + 1) / steps
-    return min(1.0, progress / 0.02, 1.0 - 0.97 * math.sqrt(max(0.0, (progress - 0.8) / 0.2)))
+    decay = (progress - (1 - cooldown)) / cooldown
+    return min(1.0, progress / warmup, 1.0 - 0.97 * math.sqrt(max(0.0, decay)))
+
+
+def router_rate(step, steps, gamma, taper, cooldown):
+    """Sesgo tras el paso (base uno). Con rampa llega a cero en el último paso."""
+    if not taper:
+        return gamma if step <= steps * 9 // 10 else 0.0
+    return gamma * min(1.0, (steps - step) / (steps * cooldown))
 
 
 def orthogonalize(update, steps, refine=False):
@@ -78,6 +86,12 @@ class NorMuonV5MoE:
         batch=40,
         *,
         lr_muon=0.010,
+        lr_experts=None,
+        lr_ple=0.007,
+        lr_lexical=0.007,
+        warmup=0.02,
+        cooldown=0.20,
+        taper=False,
         wd_muon=0.02,
         ns_trunk=5,
         ns_experts=3,
@@ -100,6 +114,12 @@ class NorMuonV5MoE:
             raise ValueError("beta2 debe estar en [0, 1)")
         if not 0 < lr_muon < math.inf or not 0 <= wd_muon < math.inf:
             raise ValueError("LR o decaimiento inválido")
+        self.lr_experts = lr_muon if lr_experts is None else lr_experts
+        if not all(0 < lr < math.inf for lr in (self.lr_experts, lr_ple, lr_lexical)):
+            raise ValueError("LR de expertos o memoria inválido")
+        wsd(0, 1, warmup, cooldown)
+        self.lr_ple, self.lr_lexical = lr_ple, lr_lexical
+        self.warmup, self.cooldown, self.taper = warmup, cooldown, taper
         self.adam_only = adam_only
         self.world = world
         self.max_ratio = max_ratio
@@ -134,8 +154,10 @@ class NorMuonV5MoE:
             else:
                 if name == "tokens.weight":
                     rates = (0.007, 0.1)
-                elif name in ("ple.weight", "lexical.weight"):
-                    rates = (0.007, 0.0)
+                elif name == "ple.weight":
+                    rates = (lr_ple, 0.0)
+                elif name == "lexical.weight":
+                    rates = (lr_lexical, 0.0)
                 elif router:
                     rates = (0.001, 0.01)
                 elif p.ndim >= 2:
@@ -194,7 +216,7 @@ class NorMuonV5MoE:
 
     @torch.no_grad()
     def step(self, i, steps):
-        scale = wsd(i, steps)
+        scale = wsd(i, steps, self.warmup, self.cooldown)
         for group in self.adam.param_groups:
             group["lr"] = group["peak"] * scale
         self.adam.step()
@@ -203,7 +225,7 @@ class NorMuonV5MoE:
             return 0.0014 * scale
 
         beta = min(0.95, 0.85 + i / 1000)
-        lr = self.lr_muon * scale
+        trunk_lr = self.lr_muon * scale
         rng = torch.Generator().manual_seed((self.seed + self.muon_step) % 2**64)
         self.muon_step += 1
 
@@ -245,6 +267,7 @@ class NorMuonV5MoE:
 
             # 3. Normalización NorMuon V5 (strength=0.25, suelo relativo 1e-4, conserva norma)
             columns = (kind != "q_proj") and (m > n)
+            lr = self.lr_experts * scale if kind == "expert" else trunk_lr
             gain = lr * max(1.0, (m / n) ** 0.5)
             limit = None
             if self.max_ratio:
@@ -273,4 +296,4 @@ class NorMuonV5MoE:
             else:
                 torch._foreach_mul_(ps, 1.0 - self.wd_muon * lr)
                 torch._foreach_add_(ps, update.unbind(0), alpha=-gain)
-        return lr
+        return trunk_lr
