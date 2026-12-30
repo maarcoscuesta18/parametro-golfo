@@ -12,14 +12,17 @@ from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import sparse_pilot
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from modeling_qwen_moe import QwenMiniConfig, QwenMiniLM, dispatch_experts, lexical_ids
 from optim import NorMuonV5MoE, distributed_ns, orthogonalize, router_rate, wsd
 from pilot import ARMS
+from sparse_pilot import choose_recipe, require_a100
 from torch.nn.parallel import DistributedDataParallel
 from train import (
+    SPARSE_TRIALS,
     TUNED,
     T,
     backward_step,
@@ -184,39 +187,167 @@ class QwenMiniTests(unittest.TestCase):
             self.assertEqual((cfg["parametros"], cfg["activos"]), (139_627_908, 29_035_908))
             self.assertEqual((cfg["num_experts"], cfg["top_k"]), (32, 2))
             self.assertEqual((cfg["filas"], cfg["contexto"], cfg["tokens"]), (1_680_000, 1000, 1_680_000_000))
-            self.assertEqual(len(cfg["sha256_parquet"]), 4)
+            self.assertEqual(len(cfg["sha256_parquet"]), 1)
+            self.assertEqual(cfg["parquet"], "data/train-00000-of-00004.parquet")
+            self.assertEqual((cfg["filas_distintas"], cfg["filas_repetidas"]), (500_000, 1_180_000))
+            self.assertEqual(
+                [c["filas_repetidas"] for c in cfg["filas_por_corte"].values()],
+                [0, 0, 340_000, 760_000, 1_180_000],
+            )
             self.assertEqual(cfg["pasos"], 42_000)
             self.assertEqual(cfg["checkpoints"], {f"ck_{p:03}": 420 * p for p in (10, 25, 50, 75, 100)})
             self.assertEqual(cfg["flops"], sum(cfg["desglose"].values()))
             self.assertLessEqual(max(cfg["flops"], cfg["flops_6nd_activos"]), 3 * 10**17)
         self.assertGreater(sparse["flops"], control["flops"])
 
-    def test_ordered_shards_and_resume(self):
+    def test_pilot_hardware(self):
+        with patch("torch.cuda.is_available", return_value=False), self.assertRaises(RuntimeError):
+            require_a100()
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.get_device_name", return_value="GTX 1060") as name,
+            patch("torch.cuda.is_bf16_supported", return_value=False) as bf16,
+        ):
+            with self.assertRaises(RuntimeError):
+                require_a100()
+            name.return_value = "NVIDIA A100-SXM4-40GB"
+            with self.assertRaises(RuntimeError):
+                require_a100()
+            bf16.return_value = True
+            require_a100()
+            bf16.assert_called_with(including_emulation=False)
+
+    def test_selection_uses_new_blocks_and_both_confirmations(self):
+        calls = []
+        delta = [-0.1, -0.02, -0.03]
+
+        def run(name, seed, block):
+            calls.append((name, seed, block))
+            loss = 5 + (delta[block] if name == "higher" else 0)
+            if name == "lower":
+                return {"probe_nll": 4.0, "min_experts": 30, "median_peak": 15.0}
+            return {"probe_nll": loss, "min_experts": 32, "median_peak": 2.0}
+
+        result = choose_recipe(run, 101)
+        self.assertEqual(result["recipe"], "higher")
+        self.assertEqual(len(calls), len(SPARSE_TRIALS) + 4)
+        self.assertEqual(
+            calls[-4:], [("inherited", 202, 1), ("higher", 202, 1), ("inherited", 303, 2), ("higher", 303, 2)]
+        )
+        delta[2] = 0.001
+        self.assertEqual(choose_recipe(run, 101)["recipe"], "inherited")
+
+    def test_pilot_cache_and_split(self):
+        def fake_trial(train, fresh, name, seed, micro):
+            self.assertEqual(list(train), list(range(4000)))
+            start = 4000 + 400 * ((seed - 101) // 101)
+            self.assertEqual(list(fresh), list(range(start, start + 400)))
+            return {
+                "arm": name,
+                "seed": seed,
+                "min_experts": 32,
+                "median_peak": 2,
+                "probe_nll": 5 if name == "higher" else 6,
+            }
+
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("sys.argv", ["sparse_pilot.py", "--salida", d]),
+            patch("sparse_pilot.require_a100"),
+            patch("torch.cuda.get_device_name", return_value="mock"),
+            patch("sparse_pilot.rows", side_effect=range) as data,
+            patch("sparse_pilot.trial", side_effect=fake_trial) as trial,
+            patch("builtins.print"),
+        ):
+            sparse_pilot.main()
+            self.assertEqual(trial.call_count, len(SPARSE_TRIALS) + 4)
+            self.assertEqual(json.loads((Path(d) / "selection.json").read_text())["recipe"], "higher")
+            sparse_pilot.main()
+            data.assert_called_once_with(5200)
+            self.assertEqual(trial.call_count, len(SPARSE_TRIALS) + 4)
+            (Path(d) / "higher-s303.json").unlink()
+            sparse_pilot.main()
+            self.assertEqual(trial.call_count, len(SPARSE_TRIALS) + 5)
+            with (
+                patch("sys.argv", ["sparse_pilot.py", "--salida", d, "--micro", "10"]),
+                self.assertRaisesRegex(ValueError, "incompatibles"),
+            ):
+                sparse_pilot.main()
+
+    def test_all_sparse_plans(self):
+        with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
+            for name, changes in SPARSE_TRIALS.items():
+                with self.subTest(name=name):
+                    cfg = main(["--plan", "--sparse", "--recipe", name])
+                    for key, value in (TUNED | changes).items():
+                        field = {"aux": "aux_loss_coef", "gamma": "router_gamma", "taper": "router_taper"}.get(
+                            key, key
+                        )
+                        self.assertEqual(cfg["wsd"][field] if field in cfg["wsd"] else cfg[field], value)
+                    self.assertLessEqual(max(cfg["flops"], cfg["flops_6nd_activos"]), 3 * 10**17)
+
+    def test_sparse_recipe(self):
+        with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
+            earlier = main(["--plan", "--sparse", "--recipe", "inherited"])
+            current = main(["--plan", "--sparse", "--recipe", "fast_router"])
+            manual = main(
+                [
+                    "--plan",
+                    "--sparse",
+                    "--recipe",
+                    "fast_router",
+                    "--lr-router",
+                    ".002",
+                    "--lr-experts",
+                    ".009",
+                    "--lr-muon",
+                    ".014",
+                    "--wd-muon",
+                    ".005",
+                    "--router-gamma",
+                    ".001",
+                    "--aux-loss",
+                    ".006",
+                ]
+            )
+        self.assertNotEqual(earlier["salida"], current["salida"])
+        self.assertEqual(earlier["lr_experts"], 0.0125)
+        self.assertEqual(earlier["router_gamma"], 0.003)
+        self.assertEqual(earlier["aux_loss_coef"], 0.003)
+        self.assertEqual(earlier["lr_router"], 0.001)
+        for key in ("filas_por_corte", "checkpoints", "parametros", "activos", "tokens", "flops"):
+            self.assertEqual(current[key], earlier[key])
+        settings = TUNED | SPARSE_TRIALS["fast_router"]
+        self.assertEqual(current["lr_experts"], settings["lr_experts"])
+        self.assertEqual(current["router_gamma"], settings["gamma"])
+        self.assertEqual(current["aux_loss_coef"], settings["aux"])
+        self.assertEqual(current["lr_router"], settings.get("lr_router", 0.001))
+        self.assertEqual((manual["lr_router"], manual["lr_experts"]), (0.002, 0.009))
+        self.assertEqual((manual["lr_muon"], manual["wd_muon"]), (0.014, 0.005))
+        self.assertEqual((manual["router_gamma"], manual["aux_loss_coef"]), (0.001, 0.006))
+
+    def test_ordered_repeats_and_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
-            files = {}
-            for i in range(4):
-                path = Path(tmp) / f"train-{i:05d}-of-00004.parquet"
-                table = pa.table({"tokens": [[n] * (T + 1) for n in range(5 * i, 5 * i + 5)]})
-                pq.write_table(table, path, row_group_size=2)
-                files[f"data/{path.name}"] = path
-            hashes = [digest(path) for path in files.values()]
+            path = Path(tmp) / "train-00000-of-00004.parquet"
+            table = pa.table({"tokens": [[n] * (T + 1) for n in range(5)]})
+            pq.write_table(table, path, row_group_size=2)
             with (
                 patch("train.SHARD_ROWS", 5),
                 patch("train.SPARSE_ROWS", 18),
-                patch("train.SHARD_HASHES", hashes),
-                patch("train.hf_hub_download", side_effect=lambda repo, name, **kw: files[name]) as download,
+                patch("train.SHARD_SHA256", digest(path)),
+                patch("train.hf_hub_download", return_value=path) as download,
             ):
                 batches = list(training_batches(0, 6, 3))
+                download.assert_called_once()
+                self.assertEqual(download.call_args.args[1], f"data/{path.name}")
                 self.assertEqual([len(x) for x in batches], [3] * 6)
-                self.assertEqual(torch.cat(batches)[:, 0].tolist(), list(range(18)))
-                download.reset_mock()
-                resumed = list(training_batches(4, 6, 3))
-                self.assertEqual(download.call_count, 2)
-                torch.testing.assert_close(torch.cat(resumed), torch.cat(batches[4:]))
+                self.assertEqual(torch.cat(batches)[:, 0].tolist(), list(range(5)) * 3 + [0, 1, 2])
+                for step in range(1, 6):
+                    resumed = list(training_batches(step, 6, 3))
+                    torch.testing.assert_close(torch.cat(resumed), torch.cat(batches[step:]))
                 with self.assertRaisesRegex(ValueError, "Prefijo"):
                     list(training_batches(0, 7, 3))
-                hashes[2] = "incorrecto"
-                with self.assertRaisesRegex(ValueError, "Parquet incorrecto"):
+                with patch("train.SHARD_SHA256", "incorrecto"), self.assertRaisesRegex(ValueError, "Parquet"):
                     list(training_batches(4, 6, 3))
 
     def test_bad_arguments(self):
@@ -231,6 +362,7 @@ class QwenMiniTests(unittest.TestCase):
             "beta2": [-0.01, 1],
             "max-ratio": [1.01],
             "lr-muon": [0, "nan"],
+            "lr-router": [0, "inf"],
             "lr-experts": [0, "nan"],
             "lr-ple": [-1, "inf"],
             "lr-lexical": [-1, "nan"],
@@ -410,11 +542,13 @@ class QwenMiniTests(unittest.TestCase):
             torch.testing.assert_close(b, expected, rtol=1e-5, atol=1e-7)
 
     def test_memory_lr_and_cli(self):
-        opt = NorMuonV5MoE(self.model, lr_ple=0.0042, lr_lexical=0.010)
+        opt = NorMuonV5MoE(self.model, lr_ple=0.0042, lr_lexical=0.010, lr_router=0.0005)
         rates = {id(p): g["peak"] for g in opt.adam.param_groups for p in g["params"]}
         self.assertEqual(rates[id(self.model.ple.weight)], 0.0042)
         self.assertEqual(rates[id(self.model.lexical.weight)], 0.010)
         self.assertEqual(rates[id(self.model.tokens.weight)], 0.007)
+        for block in self.model.layers:
+            self.assertEqual(rates[id(block.moe.router.weight)], 0.0005)
         with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
             base = main(["--plan", "--recipe", "original"])
             tuned = main(["--plan"])

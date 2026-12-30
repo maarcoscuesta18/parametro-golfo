@@ -87,6 +87,7 @@ class NorMuonV5MoE:
         *,
         lr_muon=0.010,
         lr_experts=None,
+        lr_router=0.001,
         lr_ple=0.007,
         lr_lexical=0.007,
         warmup=0.02,
@@ -115,8 +116,9 @@ class NorMuonV5MoE:
         if not 0 < lr_muon < math.inf or not 0 <= wd_muon < math.inf:
             raise ValueError("LR o decaimiento inválido")
         self.lr_experts = lr_muon if lr_experts is None else lr_experts
-        if not all(0 < lr < math.inf for lr in (self.lr_experts, lr_ple, lr_lexical)):
-            raise ValueError("LR de expertos o memoria inválido")
+        if not all(0 < lr < math.inf for lr in (self.lr_experts, lr_router, lr_ple, lr_lexical)):
+            raise ValueError("LR de expertos, router o memoria inválido")
+        self.lr_router = lr_router
         wsd(0, 1, warmup, cooldown)
         self.lr_ple, self.lr_lexical = lr_ple, lr_lexical
         self.warmup, self.cooldown, self.taper = warmup, cooldown, taper
@@ -159,7 +161,7 @@ class NorMuonV5MoE:
                 elif name == "lexical.weight":
                     rates = (lr_lexical, 0.0)
                 elif router:
-                    rates = (0.001, 0.01)
+                    rates = (lr_router, 0.01)
                 elif p.ndim >= 2:
                     rates = (0.0014, 0.1)
                 else:

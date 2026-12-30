@@ -28,12 +28,8 @@ REV = "afaac338583a34e7437504a26f2bfb12f7424285"
 T = 1000
 SHARD_ROWS = 500_000
 SPARSE_ROWS = 1_680_000
-SHARD_HASHES = (
-    "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766",
-    "5245348d055dec3adbf7cadacd0bdfcdd2fb10540199445fef756f55de42087a",
-    "b98679d00b9703affa381d80e31a738f94112782619ec86282370cdb29259db7",
-    "05645d7d2afe9f467242ebf4f2cdf2cbb3f4788e9776c73b170ffc4c84ef1de9",
-)
+SHARD = "data/train-00000-of-00004.parquet"
+SHARD_SHA256 = "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766"
 
 # La arquitectura se elige por separado de la receta y del optimizador de control.
 SPARSE = {
@@ -55,6 +51,22 @@ TUNED = {
     "taper": True,
     "gamma": 0.003,
     "aux": 0.003,
+}
+
+
+# Cambios respecto a TUNED. El piloto y la ejecución completa comparten estos valores.
+SPARSE_TRIALS = {
+    "inherited": {},
+    "lower": {"lr_experts": 0.008},
+    "higher": {"lr_experts": 0.016},
+    "balance": {"gamma": 0.005, "aux": 0.01},
+    "fast_balance": {"lr_experts": 0.016, "gamma": 0.005, "aux": 0.01},
+    "fast_router": {"lr_experts": 0.016, "lr_router": 0.0005, "gamma": 0.005, "aux": 0.01},
+    "memory": {"lr_ple": 0.0042, "lr_lexical": 0.010},
+    "trunk": {"lr_muon": 0.008, "beta2": 0.98, "wd_muon": 0.01},
+    "cooldown": {"cooldown": 0.35},
+    "schedule": {"warmup": 0.02, "cooldown": 0.25},
+    "balanced_decay": {"gamma": 0.005, "aux": 0.01, "cooldown": 0.35},
 }
 
 
@@ -82,19 +94,24 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def row_counts(count):
+    """Lecturas acumuladas, incluidas las repeticiones en el mismo orden."""
+    unique = min(count, SHARD_ROWS)
+    return {"filas": count, "filas_distintas": unique, "filas_repetidas": count - unique}
+
+
 def row_chunks(start, stop):
-    """Intervalo [start, stop) en orden. Al reanudar, omite grupos ya procesados."""
+    """Intervalo absoluto [start, stop). Cada pasada empieza en la primera fila del mismo fichero."""
     if not 0 <= start < stop <= SPARSE_ROWS:
         raise ValueError("Prefijo de entrenamiento fuera del plan")
-    for i in range(start // SHARD_ROWS, (stop - 1) // SHARD_ROWS + 1):
-        name = f"data/train-{i:05d}-of-00004.parquet"
-        path = hf_hub_download(DATA, name, repo_type="dataset", revision=REV)
-        if digest(path) != SHARD_HASHES[i]:
-            raise ValueError(f"Parquet incorrecto: {name}")
-        with pq.ParquetFile(path) as file:
-            if file.metadata.num_rows != SHARD_ROWS:
-                raise ValueError(f"Número de filas incorrecto: {name}")
-            offset = i * SHARD_ROWS
+    path = hf_hub_download(DATA, SHARD, repo_type="dataset", revision=REV)
+    if digest(path) != SHARD_SHA256:
+        raise ValueError(f"Parquet incorrecto: {SHARD}")
+    with pq.ParquetFile(path) as file:
+        if file.metadata.num_rows != SHARD_ROWS:
+            raise ValueError(f"Número de filas incorrecto: {SHARD}")
+        for epoch in range(start // SHARD_ROWS, (stop - 1) // SHARD_ROWS + 1):
+            offset = epoch * SHARD_ROWS
             for group in range(file.num_row_groups):
                 if offset >= stop:
                     break
@@ -119,7 +136,7 @@ def rows(count):
 
 
 def training_batches(start, stop, batch):
-    """Pasos en [start, stop). Un lote puede cruzar grupos o ficheros."""
+    """Pasos en [start, stop). Un lote puede cruzar grupos o pasadas."""
     pending = None
     for chunk in row_chunks(start * batch, stop * batch):
         if pending is not None:
@@ -235,6 +252,7 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
             {"lr": g["peak"], "wd": g["weight_decay"], "betas": list(g["betas"])} for g in opt.adam.param_groups
         ],
         lr_muon=opt.lr_muon,
+        lr_router=opt.lr_router,
         lr_experts=opt.lr_experts,
         lr_ple=opt.lr_ple,
         lr_lexical=opt.lr_lexical,
@@ -250,8 +268,10 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
         max_ratio=opt.max_ratio,
         dataset=DATA,
         revision_datos=REV,
-        filas=steps * batch_size,
-        sha256_parquet=list(SHARD_HASHES[: math.ceil(steps * batch_size / SHARD_ROWS)]),
+        **row_counts(steps * batch_size),
+        filas_por_corte={f"ck_{p:03d}": row_counts(step * batch_size) for step, p in cuts.items()},
+        parquet=SHARD,
+        sha256_parquet=[SHARD_SHA256],
         codigo={f: digest(Path(__file__).with_name(f)) for f in ("train.py", "modeling_qwen_moe.py", "optim.py")},
         **budget(net, opt, batch_size, micro, sparse=sparse),
     )
@@ -488,6 +508,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                     rec = dict(
                         paso=step,
                         tokens=step * batch_size * T,
+                        **row_counts(step * batch_size),
                         perdida=nll,
                         perdida_media=window.item() / (step - window_start),
                         pasos_media=step - window_start,
@@ -546,7 +567,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--recipe", choices=("original", "tuned"), default="tuned")
+    ap.add_argument("--recipe", choices=("original", "tuned", *SPARSE_TRIALS), default="tuned")
     ap.add_argument(
         "--sparse", action="store_true", help="10 capas de ancho 384, dos expertos de 32 y 1.680 M tokens"
     )
@@ -561,14 +582,15 @@ def main(argv=None):
     ap.add_argument("--kv-heads", dest="num_key_value_heads", type=int)
     ap.add_argument("--pointer-heads", type=int, default=4)
     ap.add_argument("--pointer-dim", type=int, default=32)
-    ap.add_argument("--lr-muon", type=float, default=0.010)
+    ap.add_argument("--lr-muon", type=float)
+    ap.add_argument("--lr-router", type=float)
     ap.add_argument("--lr-experts", type=float)
     ap.add_argument("--lr-ple", type=float)
     ap.add_argument("--lr-lexical", type=float)
     ap.add_argument("--warmup", type=float)
     ap.add_argument("--cooldown", type=float)
     ap.add_argument("--router-taper", dest="taper", action=argparse.BooleanOptionalAction)
-    ap.add_argument("--wd-muon", type=float, default=0.02)
+    ap.add_argument("--wd-muon", type=float)
     ap.add_argument("--ns-trunk", type=int, default=5)
     ap.add_argument("--ns-experts", type=int, default=3)
     ap.add_argument("--strength", type=float, default=0.25)
@@ -584,9 +606,25 @@ def main(argv=None):
     ap.add_argument("--resume-every", type=int, default=1250)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
-    overrides = TUNED.copy() if args.recipe == "tuned" else {}
+    overrides = {} if args.recipe == "original" else TUNED.copy()
+    if args.recipe in SPARSE_TRIALS:
+        if not args.sparse:
+            raise ValueError("Esta receta requiere --sparse")
+        overrides.update(SPARSE_TRIALS[args.recipe])
     gamma = overrides.pop("gamma", 0.001)
-    for key in ("lr_experts", "lr_ple", "lr_lexical", "warmup", "cooldown", "taper", "beta2", "aux"):
+    for key in (
+        "lr_muon",
+        "lr_experts",
+        "lr_router",
+        "lr_ple",
+        "lr_lexical",
+        "wd_muon",
+        "warmup",
+        "cooldown",
+        "taper",
+        "beta2",
+        "aux",
+    ):
         value = getattr(args, key)
         if value is not None:
             overrides[key] = value
@@ -602,8 +640,6 @@ def main(argv=None):
             model_cfg[key] = getattr(args, key)
     opt_cfg = {
         "adam_only": args.adam_only,
-        "lr_muon": args.lr_muon,
-        "wd_muon": args.wd_muon,
         "ns_trunk": args.ns_trunk,
         "ns_experts": args.ns_experts,
         "strength": args.strength,
