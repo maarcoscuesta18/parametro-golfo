@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -29,6 +30,7 @@ T = 1000
 SHARD_ROWS = 500_000
 SPARSE_ROWS = 1_680_000
 V2_ROWS = 864_000
+V3_ROWS = 720_000
 SHARD = "data/train-00000-of-00004.parquet"
 SHARD_SHA256 = "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766"
 
@@ -55,6 +57,34 @@ V2 = {
     "expert_size": 576,
     "packed_experts": True,
 }
+
+V3 = {
+    **V2,
+    "v3": True,
+    "num_hidden_layers": 14,
+    "num_key_value_heads": 2,
+    "expert_size": 384,
+    "ple_dim": 24,
+    "buckets": 65536,
+    "memory_dim": 24,
+    "lex_dropout": 0.1,
+}
+# Coeficientes proporcionales a cuota del examen / cuota del corpus (multiplicados por 7).
+ROUTER_WEIGHTS = {"es": 4, "ca": 14, "gl": 14, "eu": 14}
+
+
+def token_forms(tokenizer):
+    """IDs equivalentes y sufijos de tres caracteres derivados del tokenizador oficial."""
+    canonical, endings, pairs = {}, {}, []
+    special = set(tokenizer.all_special_ids)
+    for token in range(len(tokenizer)):
+        raw = tokenizer.decode([token], clean_up_tokenization_spaces=False)
+        text = unicodedata.normalize("NFKC", raw).strip().casefold()
+        if not text or "\ufffd" in text or token in special:
+            text = (token,)
+        pairs.append((canonical.setdefault(text, token), endings.setdefault(text[-3:], token)))
+    return torch.tensor(pairs, dtype=torch.long)
+
 
 # La selección se mantiene explícita para poder reproducir el control con --recipe original.
 TUNED = {
@@ -97,7 +127,7 @@ V2_TRIALS = {
 
 
 def plan(batch=40, world=1, *, profile="base"):
-    count = {"base": SHARD_ROWS, "sparse": SPARSE_ROWS, "v2": V2_ROWS}[profile]
+    count = {"base": SHARD_ROWS, "sparse": SPARSE_ROWS, "v2": V2_ROWS, "v3": V3_ROWS}[profile]
     if batch < 1 or count % batch or world < 1 or batch % world:
         raise ValueError(f"--lote debe dividir {count} y ser múltiplo del número de GPU")
     steps = count // batch
@@ -126,7 +156,7 @@ def row_counts(count):
     return {"filas": count, "filas_distintas": unique, "filas_repetidas": count - unique}
 
 
-def row_chunks(start, stop):
+def row_chunks(start, stop, *, with_lang=False):
     """Intervalo absoluto [start, stop). Cada pasada empieza en la primera fila del mismo fichero."""
     if not 0 <= start < stop <= SPARSE_ROWS:
         raise ValueError("Prefijo de entrenamiento fuera del plan")
@@ -144,7 +174,7 @@ def row_chunks(start, stop):
                 end = offset + file.metadata.row_group(group).num_rows
                 if end > start:
                     first, last = max(start, offset), min(stop, end)
-                    table = file.read_row_group(group, columns=["tokens"])
+                    table = file.read_row_group(group, columns=["tokens", "lang"] if with_lang else ["tokens"])
                     col = table.column(0).slice(first - offset, last - first).combine_chunks()
                     if (
                         len(col) != last - first
@@ -152,7 +182,12 @@ def row_chunks(start, stop):
                         or not (col.value_lengths().to_numpy() == T + 1).all()
                     ):
                         raise ValueError("Bloques de entrenamiento incompletos")
-                    yield torch.from_numpy(col.flatten().to_numpy().reshape(len(col), T + 1).astype("int32"))
+                    chunk = torch.from_numpy(col.flatten().to_numpy().reshape(len(col), T + 1).astype("int32"))
+                    if with_lang:
+                        langs = table.column("lang").slice(first - offset, last - first).to_pylist()
+                        weights = torch.tensor([ROUTER_WEIGHTS[k] for k in langs], dtype=chunk.dtype)
+                        chunk = torch.cat((chunk, weights[:, None]), dim=1)
+                    yield chunk
                 offset = end
 
 
@@ -161,10 +196,10 @@ def rows(count):
     return torch.cat(list(row_chunks(0, count)))
 
 
-def training_batches(start, stop, batch):
+def training_batches(start, stop, batch, *, with_lang=False):
     """Pasos en [start, stop). Un lote puede cruzar grupos o pasadas."""
     pending = None
-    for chunk in row_chunks(start * batch, stop * batch):
+    for chunk in row_chunks(start * batch, stop * batch, with_lang=with_lang):
         if pending is not None:
             chunk = torch.cat((pending, chunk))
         end = len(chunk) // batch * batch
@@ -218,6 +253,12 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
         "ema": 3 * (n_total + layers * c.num_experts) * steps,
         "indices": (256 + 128 * layers * c.top_k) * tokens,
     }
+    if c.v3:
+        # Las proyecciones del experto compartido y los nuevos módulos ya están en n_active.
+        # Reservas adicionales por canal y por pareja de posiciones (máscaras y mezcla de sufijos).
+        parts["canon_puertas_saltos"] = layers * (128 * d + 48 * c.expert_size + 32 * c.num_experts) * tokens
+        parts["sufijos"] = 128 * T * tokens
+        parts["memoria_lexica"] = (512 + 128 * 6 * c.memory_dim) * tokens
     flops_6nd_activos = 6 * n_active * tokens
     flops_total = sum(parts.values())
     if max(flops_6nd_activos, flops_total) > 3 * 10**17:
@@ -237,7 +278,20 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
 def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma, profile="base"):
     c = net.config
     return dict(
-        arquitectura="qwen-mini-moe-v2" if profile == "v2" else "qwen-mini-moe",
+        arquitectura=f"qwen-mini-moe-{profile}" if profile in ("v2", "v3") else "qwen-mini-moe",
+        **(
+            {
+                "expertos_compartidos": 1,
+                "bancos_lexicos": 6,
+                "lex_dropout": c.lex_dropout,
+                "pesos_router": ROUTER_WEIGHTS,
+                "sufijos": [1, 2, 3],
+                "canon_retardos": 2,
+                "saltos": c.num_hidden_layers // 2,
+            }
+            if c.v3
+            else {}
+        ),
         etapa="minigolfo",
         semilla=seed,
         lote=batch_size,
@@ -363,15 +417,19 @@ def export(out, name, net, tok, ema):
     print("checkpoint", name, flush=True)
 
 
-def backward_step(forward, batch, micro, rank, world, device, bf16, aux_coef):
+def backward_step(forward, batch, micro, rank, world, device, bf16, aux_coef, *, with_lang=False):
     chunks = batch[rank::world].split(micro)
     losses = torch.zeros(2, device=device)
     for j, chunk in enumerate(chunks):
         xy = chunk.to(device, dtype=torch.long, non_blocking=True)
+        kwargs = {}
+        if with_lang:
+            kwargs["row_weights"] = xy[:, -1].float()
+            xy = xy[:, :-1]
         defer = world > 1 and j + 1 < len(chunks)
         with forward.no_sync() if defer else contextlib.nullcontext():
             with torch.autocast(device.type, torch.bfloat16, enabled=bf16):
-                result = forward(xy[:, :-1], targets=xy[:, 1:], return_aux=aux_coef > 0)
+                result = forward(xy[:, :-1], targets=xy[:, 1:], return_aux=aux_coef > 0, **kwargs)
                 nll, aux = result if aux_coef else (result, result.new_zeros(()))
             scale = len(chunk) / len(batch)
             total = nll + aux_coef * aux
@@ -384,6 +442,8 @@ def sync_router(net, world, gamma, log):
     if world > 1:
         for layer in net.layers:
             dist.all_reduce(layer.moe._load_counts)
+            if net.config.v3:
+                dist.all_reduce(layer.moe._weighted_counts)
     return net.update_router_bias(gamma, log=log)
 
 
@@ -457,6 +517,11 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
     torch.manual_seed(cfg["semilla"])
     torch.set_float32_matmul_precision("highest")
     net = QwenMiniLM(config).to(device).train()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_file=str(TOKENIZER), bos_token="<bos>", eos_token="<eos>", clean_up_tokenization_spaces=False
+    )
+    if config.v3:
+        net.forms.copy_(token_forms(tok))
     opt = NorMuonV5MoE(net, **options)
     resume, log = out / "resume.pt", out / "log.jsonl"
     start, elapsed, pending, ema = 0, 0.0, None, None
@@ -483,18 +548,19 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
     forward = DistributedDataParallel(net, device_ids=[local], broadcast_buffers=False) if world > 1 else net
     if main_rank:
         prepare_output(out, cfg, start)
-        tok = PreTrainedTokenizerFast(
-            tokenizer_file=str(TOKENIZER), bos_token="<bos>", eos_token="<eos>", clean_up_tokenization_spaces=False
-        )
-        params = list(net.state_dict().values())
+        # Los mapas de formas son enteros constantes. Se exportan intactos junto a la EMA.
+        state = net.state_dict()
+        floating = [k for k, v in state.items() if v.is_floating_point()]
+        params = [state[k] for k in floating]
         if ema is None:
             ema = {k: v.clone() for k, v in net.state_dict().items()}
+        averages = [ema[k] for k in floating]
         if pending and not (out / pending).exists():
             export(out, pending, net, tok, ema)
         print(json.dumps(cfg), flush=True)
     if world > 1:
         dist.barrier()
-    data = training_batches(start, stop, batch_size)
+    data = training_batches(start, stop, batch_size, with_lang=config.v3)
     t0 = time.monotonic() - elapsed
     window = torch.zeros((), device=device)
     window_start = start
@@ -503,6 +569,9 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             step = i + 1
             save = step % resume_every == 0 or step in cuts or step == stop
             logging = step <= 3 or step % 25 == 0 or save
+            if config.lex_dropout:
+                # Mismo descarte al reanudar un paso con la misma topología.
+                torch.cuda.manual_seed((cfg["semilla"] + i * world + rank) % 2**64)
             net.zero_grad(set_to_none=True)
             losses = backward_step(
                 forward,
@@ -513,6 +582,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                 device,
                 bf16,
                 cfg["aux_loss_coef"],
+                with_lang=config.v3,
             )
             grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True)
             lr = opt.step(i, steps)
@@ -520,7 +590,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             stats = sync_router(net, world, gamma, logging and main_rank)
             window.add_(losses[0])
             if main_rank:
-                torch._foreach_lerp_(list(ema.values()), params, max(1.0 / step, 0.005))
+                torch._foreach_lerp_(averages, params, max(1.0 / step, 0.005))
             if logging:
                 peak = torch.tensor(torch.cuda.max_memory_allocated(), device=device)
                 if world > 1:
@@ -609,6 +679,13 @@ def main(argv=None):
         const="v2",
         help="12 capas de ancho 512, dos expertos de 16 y 864 M tokens",
     )
+    profiles.add_argument(
+        "--v3",
+        dest="profile",
+        action="store_const",
+        const="v3",
+        help="14 capas, dos expertos de 16 más uno compartido y 720 M tokens",
+    )
     ap.set_defaults(profile="base")
     ap.add_argument("--semilla", type=int, default=101)
     ap.add_argument("--lote", type=int, default=40)
@@ -645,8 +722,12 @@ def main(argv=None):
     ap.add_argument("--resume-every", type=int, default=1250)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
-    args.recipe = args.recipe or ("balanced_decay" if args.profile == "v2" else "tuned")
-    if args.profile == "v2":
+    args.recipe = args.recipe or ("balanced_decay" if args.profile in ("v2", "v3") else "tuned")
+    if args.profile == "v3":
+        if args.recipe != "balanced_decay":
+            raise ValueError("V3 parte de balanced_decay")
+        overrides = BALANCED | {"aux": 0.005}
+    elif args.profile == "v2":
         if args.recipe not in V2_TRIALS:
             raise ValueError("Receta incompatible con --v2")
         overrides = V2_TRIALS[args.recipe].copy()
@@ -675,7 +756,7 @@ def main(argv=None):
         if value is not None:
             overrides[key] = value
     model_cfg = {
-        **{"base": {}, "sparse": SPARSE, "v2": V2}[args.profile],
+        **{"base": {}, "sparse": SPARSE, "v2": V2, "v3": V3}[args.profile],
         "top_k": args.top_k,
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,

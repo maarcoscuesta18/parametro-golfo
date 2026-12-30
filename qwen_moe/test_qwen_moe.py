@@ -19,9 +19,12 @@ import torch.nn.functional as F
 from modeling_qwen_moe import (
     QwenMiniConfig,
     QwenMiniLM,
+    canon,
     dispatch_experts,
     dispatch_packed,
     lexical_ids,
+    lexical_v3,
+    suffix_copy,
 )
 from optim import NorMuonV5MoE, distributed_ns, orthogonalize, router_rate, wsd
 from pilot import ARMS
@@ -29,6 +32,7 @@ from sparse_pilot import choose_recipe, require_a100
 from torch.nn.parallel import DistributedDataParallel
 from train import (
     SPARSE_TRIALS,
+    TOKENIZER,
     TUNED,
     V2_TRIALS,
     T,
@@ -42,10 +46,11 @@ from train import (
     prepare_output,
     save_resume,
     sync_router,
+    token_forms,
     training_batches,
     trim_log,
 )
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
 
 
 def ddp_worker(rank, store, cfg, batch):
@@ -244,6 +249,118 @@ class QwenMiniTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "hasta"):
                 main(args + ["--hasta", "21601"])
 
+    def model_v3(self):
+        cfg = copy.deepcopy(self.cfg)
+        cfg.v3 = cfg.packed_experts = True
+        cfg.lex_dropout = 0.1
+        return QwenMiniLM(cfg)
+
+    def test_v3_plan(self):
+        with patch.dict(os.environ, WORLD_SIZE="1"), patch("builtins.print"):
+            args = ["--v3", "--plan"]
+            plan40 = main(args + ["--micro", "40"])
+            plan20 = main(args + ["--micro", "20"])
+            self.assertEqual(plan40["flops"], plan20["flops"])
+            self.assertEqual(plan40["desglose"], plan20["desglose"])
+            self.assertEqual(plan40["parametros"], 182_194_436)
+            self.assertEqual(plan40["activos"], 66_588_932)
+            self.assertEqual(plan40["parametros"] - plan40["activos"], 14 * 14 * 3 * 384 * 512)
+            self.assertEqual(plan40["flops"], sum(plan40["desglose"].values()))
+            self.assertEqual(plan40["flops_6nd_activos"], 6 * 66_588_932 * 720_000_000)
+            self.assertLessEqual(max(plan40["flops"], plan40["flops_6nd_activos"]), 3 * 10**17)
+            self.assertEqual(plan40["checkpoints"], {f"ck_{p:03}": 180 * p for p in (10, 25, 50, 75, 100)})
+            self.assertEqual(
+                [x["filas_repetidas"] for x in plan40["filas_por_corte"].values()], [0, 0, 0, 40_000, 220_000]
+            )
+            self.assertEqual(plan40["pesos_router"], {"es": 4, "ca": 14, "gl": 14, "eu": 14})
+            self.assertEqual(plan40["aux_loss_coef"], 0.005)
+            self.assertEqual(plan40["expertos_compartidos"], 1)
+            with self.assertRaisesRegex(ValueError, "presupuesto"):
+                main(args + ["--top-k", "3"])
+            with self.assertRaisesRegex(ValueError, "hasta"):
+                main(args + ["--hasta", "18001"])
+
+    def test_v3_suffix_reference(self):
+        ids = torch.tensor([[1, 5, 6, 8, 5, 6, 8, 5, 6, 1, 5, 6, 8, 5, 6]])
+        t = ids.size(1)
+        doc = ids.eq(1).cumsum(-1)
+        allowed = (doc[:, :, None] == doc[:, None, :]).tril()
+        ptr = torch.eye(t).unsqueeze(0)
+        logits = torch.zeros(1, t, 4, requires_grad=True)
+        copy = suffix_copy(ids, allowed, ptr, logits, 1)
+        ref = ptr.clone()
+        seq = ids[0].tolist()
+        for i in range(t):
+            start = max(j for j in range(i + 1) if seq[j] == 1) + 1
+            branches = 1
+            for n in (1, 2, 3):
+                hits = [j for j in range(start + n, i + 1) if seq[j - n : j] == seq[i + 1 - n : i + 1]]
+                if hits:
+                    ref[0, i, hits] += 1 / len(hits)
+                    branches += 1
+            ref[0, i] /= branches
+        torch.testing.assert_close(copy, ref)
+        copy.square().sum().backward()
+        self.assertTrue(logits.grad.isfinite().all() and logits.grad.any())
+
+    def test_v3_lexical_and_canon_boundaries(self):
+        tok = PreTrainedTokenizerFast(tokenizer_file=str(TOKENIZER), bos_token="<bos>", eos_token="<eos>")
+        forms = token_forms(tok)
+        self.assertEqual(forms.shape, (16384, 2))
+        self.assertEqual(forms[1].tolist(), [1, 1])
+        self.assertLess(len(forms[:, 1].unique()), len(forms[:, 0].unique()))
+        ids = torch.tensor([[2, 3, 5, 1, 7, 9, 10], [4, 6, 9, 1, 7, 9, 10]])
+        keys = lexical_v3(ids, 1, 65536, forms)
+        torch.testing.assert_close(keys[0, 3:], keys[1, 3:])
+        torch.testing.assert_close(keys // 65536, torch.arange(6).expand_as(keys))
+        x = ids.float().unsqueeze(-1)
+        y = canon(x, torch.ones(2, 1), ids.ne(1).unsqueeze(-1))
+        torch.testing.assert_close(y[0, 3:, 0], torch.tensor([1.0, 8.0, 17.0, 26.0]))
+        torch.testing.assert_close(y[0, 3:], y[1, 3:])
+
+    def test_v3_training_export_and_causality(self):
+        net = self.model_v3()
+        net.forms[8] = torch.tensor([7, 6])
+        opt = NorMuonV5MoE(net)
+        inputs = torch.cat([self.ids, torch.tensor([[4], [14]])], dim=1)
+        loss = backward_step(net, inputs, 2, 0, 1, torch.device("cpu"), False, 0.005, with_lang=True)
+        self.assertTrue(loss.isfinite().all())
+        self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in net.parameters()))
+        for layer in net.layers:
+            self.assertTrue(layer.moe.w_down.grad[-1].any())
+            self.assertTrue(layer.moe.w_gate_up.grad[-2:].any())
+            self.assertTrue(layer.canon_taps.grad.any())
+            self.assertEqual(layer.moe._weighted_counts.sum().item(), (4 + 14) * 7 * 2)
+        opt.step(0, 18000)
+        net.update_router_bias(0.005)
+        net.eval()
+        logits = net(self.ids).logits
+        torch.testing.assert_close(logits.exp().sum(-1), torch.ones_like(self.ids, dtype=torch.float))
+        torch.testing.assert_close(
+            net.objective(self.ids[:, :-1], self.ids[:, 1:]), net(self.ids, labels=self.ids).loss
+        )
+        for n in (1, 2, 5, 7):
+            torch.testing.assert_close(logits[:1, :n], net(self.ids[:1, :n]).logits)
+        with tempfile.TemporaryDirectory() as d:
+            net.save_pretrained(d)
+            restored = AutoModelForCausalLM.from_pretrained(d, trust_remote_code=True)
+            torch.testing.assert_close(restored.forms, net.forms)
+            torch.testing.assert_close(restored(self.ids).logits, logits)
+
+    def test_v3_router_weights_and_raw_counts(self):
+        net = self.model_v3()
+        moe = net.layers[0].moe
+        with torch.no_grad():
+            moe.router.weight.zero_()
+            moe.router.weight[:, 0] = torch.tensor([2.0, 1.0, -1.0, -2.0])
+        z = torch.ones(2, 4, 64)
+        z[1].neg_()
+        moe(z, [], torch.tensor([4.0, 14.0]))
+        stats = net.update_router_bias(0.005, log=True)
+        self.assertEqual(stats["asignaciones_por_capa"][0], [4, 4, 4, 4])
+        torch.testing.assert_close(moe.router_bias, torch.tensor([0.005, 0.005, -0.005, -0.005]))
+        self.assertFalse(moe._weighted_counts.any())
+
     def test_pilot_hardware(self):
         with patch("torch.cuda.is_available", return_value=False), self.assertRaises(RuntimeError):
             require_a100()
@@ -379,7 +496,7 @@ class QwenMiniTests(unittest.TestCase):
     def test_ordered_repeats_and_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "train-00000-of-00004.parquet"
-            table = pa.table({"tokens": [[n] * (T + 1) for n in range(5)]})
+            table = pa.table({"tokens": [[n] * (T + 1) for n in range(5)], "lang": ["es", "ca", "gl", "eu", "es"]})
             pq.write_table(table, path, row_group_size=2)
             with (
                 patch("train.SHARD_ROWS", 5),
@@ -392,6 +509,9 @@ class QwenMiniTests(unittest.TestCase):
                 self.assertEqual(download.call_args.args[1], f"data/{path.name}")
                 self.assertEqual([len(x) for x in batches], [3] * 6)
                 self.assertEqual(torch.cat(batches)[:, 0].tolist(), list(range(5)) * 3 + [0, 1, 2])
+                weighted = torch.cat(list(training_batches(1, 6, 3, with_lang=True)))
+                torch.testing.assert_close(weighted[:, :-1], torch.cat(batches[1:]))
+                self.assertEqual(weighted[:, -1].tolist(), [14, 4, 4, 14, 14] * 3)
                 for step in range(1, 6):
                     resumed = list(training_batches(step, 6, 3))
                     torch.testing.assert_close(torch.cat(resumed), torch.cat(batches[step:]))
