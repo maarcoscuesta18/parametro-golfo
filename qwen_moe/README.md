@@ -1,5 +1,9 @@
 # Qwen Mini MoE para Minigolfo
 
+## V5.3 · memoria calibrada y controles independientes
+
+El [cuaderno de V5.3](../colab_qwen_mini_moe_v53.ipynb) empieza comparando V5.2 y V5.3 con la misma semilla y el mismo prefijo de entrenamiento. Incluye una prueba independiente del segundo flujo residual. La [ficha de V5.3](V53.md) recoge los resultados de CPU, el coste estimado y la interpretación de cada control. Falta medir BPB oficial.
+
 ## V5.2 · candidato experimental sin BPB medido
 
 El [cuaderno de V5.2](../colab_qwen_mini_moe_v52.ipynb) compara dos pilotos en filas de entrenamiento por defecto. El modo `full` entrena desde cero y evalúa los cinco cortes. La [ficha de V5.2](V52.md) documenta la memoria de prefijos, la mezcla final, el coste y los controles.

@@ -119,6 +119,15 @@ V52 = {
     "blend_075": 0.20,
 }
 
+V53 = {
+    **V52,
+    "v53": True,
+    "calibrated_prefix": True,
+    "dual_residual": False,
+    "boundary_prior": True,
+    "fast_ema": True,
+}
+
 # Coeficientes proporcionales a cuota del examen / cuota del corpus (multiplicados por 7).
 ROUTER_WEIGHTS = {"es": 4, "ca": 14, "gl": 14, "eu": 14}
 LANG_IDS = {lang: i for i, lang in enumerate(ROUTER_WEIGHTS)}
@@ -136,6 +145,59 @@ def v51_lang_weights(i, steps, *, ramp=True):
     progress = (i + 1) / steps
     alpha = min(1.0, max(0.0, (progress - 0.50) / 0.40))
     return tuple(base + alpha * (target - base) for base, target in zip(LANG_BASE, LANG_TARGET, strict=True))
+
+
+def boundary_rules(tokenizer_path):
+    """Máscara de pares incompatibles con ByteLevel y BPE, 8 destinos por byte."""
+    import numpy as np
+
+    spec = json.loads(tokenizer_path.read_bytes())
+    model = spec["model"]
+    if spec["pre_tokenizer"]["type"] != "ByteLevel" or not spec["pre_tokenizer"]["use_regex"]:
+        raise ValueError("Se necesita el pretokenizador ByteLevel oficial")
+    vocab = model["vocab"]
+    # Inversa de la codificación de bytes usada por ByteLevel.
+    plain = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    remap = {chr(i): i for i in plain}
+    remap.update({chr(256 + j): i for j, i in enumerate(sorted(set(range(256)) - plain))})
+    tokens = [None] * len(vocab)
+    for symbol, idx in vocab.items():
+        tokens[idx] = bytes(remap[c] for c in symbol)
+    # No extender la regla a fronteras dudosas (contracciones, dígitos, puntuación).
+    left_ok, right_ok, complete, continuation, lead = [set() for _ in range(5)]
+    for idx, raw in enumerate(tokens):
+        if idx < 2:
+            continue
+        if 128 <= raw[0] < 192:
+            continuation.add(idx)
+        if 194 <= raw[-1] <= 244:
+            lead.add(idx)
+        try:
+            word = raw.decode("utf8")
+        except UnicodeDecodeError:
+            continue
+        complete.add(idx)
+        if word.isalpha():
+            right_ok.add(idx)
+        # Una contracción inglesa aislada por el regex termina como máximo
+        # en dos letras. Un prefijo con espacio también asegura continuidad.
+        if (word.startswith(" ") and word[1:].isalpha()) or (len(word) >= 3 and word.isalpha()):
+            left_ok.add(idx)
+
+    forbidden = np.zeros((len(vocab), len(vocab)), dtype=np.bool_)
+    forbidden[np.ix_(list(complete), list(continuation))] = True
+    forbidden[np.ix_(list(lead), list(set(range(2, len(vocab))) - continuation))] = True
+    merges = [(vocab[a], vocab[b], vocab[a+b]) for a, b in model["merges"]]
+    # Al recorrer BPE al revés, cada lista contiene las piezas finales que
+    # todavía tendrían ese extremo expuesto al llegar al rango de la fusión.
+    endings = [[i] if i in left_ok else [] for i in range(len(vocab))]
+    beginnings = [[i] if i in right_ok else [] for i in range(len(vocab))]
+    for a, b, parent in reversed(merges):
+        if endings[a] and beginnings[b]:
+            forbidden[np.ix_(endings[a], beginnings[b])] = True
+        endings[b].extend(endings[parent])
+        beginnings[a].extend(beginnings[parent])
+    return torch.from_numpy(np.packbits(forbidden, axis=-1, bitorder="little"))
 
 
 def token_forms(tokenizer, *, extended=False):
@@ -456,6 +518,16 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
         # candidatos por token) y scatter de logits. Pesos ya incluidos en 6ND.
         parts["memoria_prefijos"] = (32768 + 8 * c.vocab_size) * tokens * opt.world
         diagnostics["bytes_memoria_prefijos"] = model.prefix.slots.numel() * 8
+    if c.calibrated_prefix:
+        # Orden adicional, consenso, margen, mezcla y hasta cuatro aciertos anteriores.
+        parts["calibracion_prefijos"] = (65536 + 4 * c.vocab_size) * tokens * opt.world
+    if c.dual_residual:
+        parts["rotacion_residual"] = (64 * d * layers) * tokens
+    if c.boundary_prior:
+        # La matriz se construye una vez antes de entrenar y el ajuste solo se
+        # aplica al evaluar. Reservamos también el coste de preparar la tabla.
+        parts["tabla_bpe"] = 32 * c.vocab_size**2 * opt.world
+        diagnostics["bytes_tabla_bpe"] = model.forbidden.numel()
     if c.blend_075 and profile != "v51_pilot":
         parts["interpolacion_final"] = 3 * n_total
     flops_6nd_activos = 6 * n_active * tokens
@@ -789,6 +861,21 @@ def pilot_validation(net, tok, samples, device, micro):
     }
 
 
+def pilot_controls(net, tok, samples, device, micro):
+    """Medir cada corrección sobre la misma EMA congelada sin actualizar las tablas."""
+    controls = {}
+    cfg = net.config
+    for field in ("boundary_prior", "prefix_bits"):
+        value = getattr(cfg, field)
+        if value:
+            try:
+                setattr(cfg, field, type(value)())
+                controls["sin_" + field] = pilot_validation(net, tok, samples, device, micro)
+            finally:
+                setattr(cfg, field, value)
+    return controls
+
+
 def backward_step(
     forward,
     batch,
@@ -936,6 +1023,14 @@ def train(
             prefijos_bits=config.prefix_bits,
             mezcla_ck075=config.blend_075 if profile != "v51_pilot" else 0.0,
         )
+    if config.v53:
+        cfg.update(
+            arquitectura="qwen-mini-moe-v53" + ("_pilot" if profile == "v51_pilot" else ""),
+            doble_residuo=config.dual_residual,
+            prefijos_calibrados=config.calibrated_prefix,
+            fronteras_bpe=config.boundary_prior,
+            ema_rapida=config.fast_ema,
+        )
     if plan_only:
         cfg.update(salida=str(out), hasta=stop, resume_every=resume_every)
         if int(os.environ.get("RANK", "0")) == 0:
@@ -952,6 +1047,16 @@ def train(
     finally:
         if world > 1:
             dist.destroy_process_group()
+
+
+def ema_weight(step, gap, rate, fast):
+    """Peso equivalente de la EMA al agrupar varias actualizaciones."""
+    if fast:
+        # Reducir el peso de los primeros pasos, respetando la tasa mínima
+        # y la aceleración final. El producto evita sesgos al cambiar el ritmo.
+        return 1 - math.prod(1 - max(10 / (i + 9), rate) for i in range(step - gap + 1, step + 1))
+    weight = max(1.0 / step, rate)
+    return weight if gap == 1 else 1.0 - (1.0 - weight) ** gap
 
 
 def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir):
@@ -983,6 +1088,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         eos_token="<eos>",
         clean_up_tokenization_spaces=False,
     )
+    if config.boundary_prior:
+        net.forbidden.copy_(boundary_rules(TOKENIZER))
     if config.v3:
         net.forms.copy_(token_forms(tok, extended=config.v51))
     opt = NorMuonV5MoE(net, **options)
@@ -1080,7 +1187,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                 do_ema = (not config.v51) or step <= 100 or in_tail or save or (step - ema_last_step >= 4)
                 if do_ema:
                     gap = max(1, step - ema_last_step)
-                    eff_rate = max(1.0 / step, ema_rate) if gap == 1 else 1.0 - (1.0 - max(1.0 / step, ema_rate)) ** gap
+                    eff_rate = ema_weight(step, gap, ema_rate, config.fast_ema)
                     torch._foreach_lerp_(averages, params, eff_rate)
                     ema_last_step = step
             if logging:
@@ -1177,6 +1284,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             summary["validacion"] = pilot_validation(net, tok, samples, device, cfg["micro"])
             net.load_state_dict(ema)
             summary["validacion_ema"] = pilot_validation(net, tok, samples, device, cfg["micro"])
+            if config.v53:
+                summary["controles_ema"] = pilot_controls(net, tok, samples, device, cfg["micro"])
         write_json(out / "resumen.json", summary)
         print(json.dumps(summary), flush=True)
 
@@ -1251,6 +1360,14 @@ def main(argv=None):
         const="v52",
         help="SWA-128, 128 expertos, Polar Express 5/5, memoria de prefijos y mezcla final",
     )
+    profiles.add_argument(
+        "--v53", dest="profile", action="store_const", const="v53",
+        help="Prefijos calibrados, segundo flujo opcional, corrección BPE y arranque rápido de EMA",
+    )
+    ap.add_argument("--dual-residual", action="store_true", help="Probar el flujo ortogonal adicional de V5.3")
+    ap.add_argument("--no-boundary-prior", action="store_true")
+    ap.add_argument("--no-fast-ema", action="store_true")
+    ap.add_argument("--legacy-prefix", action="store_true", help="Usar la memoria original de V5.2 en V5.3")
     ap.add_argument("--no-prefix-memory", action="store_true", help="Control V5.2 sin memoria externa")
     ap.add_argument("--no-blend", action="store_true", help="Control V5.2 sin interpolación final")
     ap.add_argument("--router-sign", action="store_true", help="Control V4 con el sesgo de V3.1")
@@ -1312,7 +1429,12 @@ def main(argv=None):
     ap.add_argument("--resume-every", type=int)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
-    v52 = args.profile == "v52"
+    v53 = args.profile == "v53"
+    if not v53 and (args.dual_residual or args.no_boundary_prior or args.no_fast_ema or args.legacy_prefix):
+        raise ValueError("Los controles de V5.3 requieren --v53")
+    if args.no_prefix_memory and args.legacy_prefix:
+        raise ValueError("Elige memoria V5.2 o sin memoria")
+    v52 = v53 or args.profile == "v52"
     if v52:
         # Comparte la receta, cortes y controles de V5.1.
         args.profile = "v51"
@@ -1321,7 +1443,7 @@ def main(argv=None):
         if args.ns_trunk is None:
             args.ns_trunk = 5
     elif args.no_prefix_memory or args.no_blend:
-        raise ValueError("--no-prefix-memory y --no-blend requieren --v52")
+        raise ValueError("--no-prefix-memory y --no-blend requieren --v52 o --v53")
     if args.router_sign and args.profile != "v4":
         raise ValueError("--router-sign requiere --v4")
     use_v7 = args.profile in ("v5", "v51")
@@ -1403,7 +1525,7 @@ def main(argv=None):
             "v4": V4,
             "v41": V4 | {"v41": True},
             "v5": V5,
-            "v51": V52 if v52 else V51,
+            "v51": V53 if v53 else V52 if v52 else V51,
         }[args.profile],
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,
@@ -1414,6 +1536,13 @@ def main(argv=None):
             model_cfg["prefix_bits"] = 0
         if args.no_blend or args.pilot_v51:
             model_cfg["blend_075"] = 0.0
+    if v53:
+        model_cfg.update(
+            calibrated_prefix=not (args.legacy_prefix or args.no_prefix_memory),
+            dual_residual=args.dual_residual,
+            boundary_prior=not args.no_boundary_prior,
+            fast_ema=not args.no_fast_ema,
+        )
     if args.no_depth_readout:
         if args.profile != "v51":
             raise ValueError("--no-depth-readout requiere --v51")
@@ -1446,7 +1575,11 @@ def main(argv=None):
         opt_cfg["muon_ple"] = True
     variant = "adamw" if args.adam_only else "v7" if use_v7 else "v6" if args.profile == "v41" else "v5"
     if v52:
-        variant += "-v52"
+        variant += "-v53" if v53 else "-v52"
+        if v53:
+            for flag in ("dual_residual", "no_boundary_prior", "no_fast_ema", "legacy_prefix"):
+                if getattr(args, flag):
+                    variant += "-" + flag.replace("_", "")
         if args.no_prefix_memory:
             variant += "-noprefix"
         if args.no_blend:

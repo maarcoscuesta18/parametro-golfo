@@ -36,6 +36,11 @@ class QwenMiniConfig(PretrainedConfig):
                     "v5": False,
                     "v51": False,
                     "v52": False,
+                    "v53": False,
+                    "boundary_prior": False,
+                    "fast_ema": False,
+                    "dual_residual": False,
+                    "calibrated_prefix": False,
                     "prefix_bits": 0,
                     "blend_075": 0.0,
                     "depth_readout": False,
@@ -84,6 +89,14 @@ class QwenMiniConfig(PretrainedConfig):
                 raise ValueError(f"{name} debe ser un entero positivo")
         if type(self.swa_window) is not int or self.swa_window < 0:
             raise ValueError("swa_window debe ser un entero no negativo")
+        if (self.boundary_prior or self.fast_ema) and not self.v53:
+            raise ValueError("La corrección de fronteras y EMA rápida requieren V5.3")
+        if self.v53 and not self.v52:
+            raise ValueError("V5.3 requiere la base V5.2")
+        if self.dual_residual and not (self.v53 and self.relu2_experts):
+            raise ValueError("Los dos flujos requieren V5.3 con expertos ReLU²")
+        if self.calibrated_prefix and not (self.v53 and self.prefix_bits):
+            raise ValueError("La calibración requiere V5.3 con memoria de prefijos")
         if self.v52 and not self.v51:
             raise ValueError("V5.2 requiere la base V5.1")
         if self.prefix_bits and (not self.v51 or type(self.prefix_bits) is not int or not 19 <= self.prefix_bits <= 23):
@@ -492,6 +505,7 @@ class SparseMoE(nn.Module):
         self.top_k = c.top_k
         self.grouped = c.v4
         self.relu2 = c.relu2_experts
+        self.dual_residual = c.dual_residual
         self.sigmoid_mix = c.v41 or c.v51
         self.norm_router = c.v51
         self.router = nn.Linear(d, c.num_experts, False)
@@ -592,7 +606,10 @@ class SparseMoE(nn.Module):
             routed = torch.zeros_like(x).index_add_(0, tokens, (y * w.to(y.dtype)[:, None]).to(x.dtype))
         if self.relu2:
             shared = F.linear(F.relu(F.linear(x, self.shared_up[0])).square(), self.shared_down[0])
-            routed = routed + 2 * self.shared_gate(x).sigmoid() * shared
+            shared = 2 * self.shared_gate(x).sigmoid() * shared
+            if self.dual_residual:
+                return (routed + shared).view_as(z), (routed - shared).view_as(z)
+            routed = routed + shared
         elif hasattr(self, "shared_gate"):
             gate, up = F.linear(x, shared_gu.flatten(0, 1)).chunk(2, -1)
             shared = F.linear(F.silu(gate) * up, shared_down[0])
@@ -721,7 +738,20 @@ class Block(nn.Module):
         ve=None,
     ):
         x, z, v = self.attn_sublayer(x, ple, cos, sin, valid, first_v, mix, mask, ve)
-        return x + self.moe(z, aux_losses, row_weights, previous_load), v
+        output = self.moe(z, aux_losses, row_weights, previous_load)
+        if self.moe.dual_residual:
+            total, contrast = output
+            return x + total, v, contrast
+        return x + output, v
+
+
+def rotate_streams(x, side, angle):
+    """Rotación ortogonal por canal con parámetro de Cayley. Cero conserva el flujo principal."""
+    u = 0.125 * angle.float().tanh()
+    scale = (1 + u.square()).reciprocal()
+    cos = ((1 - u.square()) * scale).to(x.dtype)
+    sin = (2 * u * scale).to(x.dtype)
+    return cos * x + sin * side, cos * side - sin * x
 
 
 CE_CHUNK = 1024
@@ -745,18 +775,21 @@ def chunked_ce(logits, targets):
 
 
 class PrefixMemory(nn.Module):
-    """Sucesores de contextos exactos de 2 y 4 tokens de lotes ya cerrados.
+    """Sucesores de contextos exactos de 2 y 4 tokens (también 3 en V5.3) de lotes cerrados.
 
     Dos particiones por paridad de fila. Entrenando se lee solo la contraria,
     incluso en la segunda vuelta. No se escribe desde forward ni en evaluación.
     """
 
-    def __init__(self, bits, width, eos):
+    def __init__(self, bits, width, eos, calibrated=False):
         super().__init__()
         self.bits, self.eos = bits, eos
-        self.register_buffer("slots", torch.zeros(4 << bits, dtype=torch.long))
-        self.context = nn.Linear(width, 2, bias=False)
-        self.score = nn.Sequential(nn.Linear(6, 32, False), nn.SiLU(), nn.Linear(32, 1, False))
+        self.calibrated = calibrated
+        self.orders = 3 if calibrated else 2
+        self.stride = self.orders << bits
+        self.register_buffer("slots", torch.zeros(2 * self.stride, dtype=torch.long))
+        self.context = nn.Linear(width, self.orders, bias=False)
+        self.score = nn.Sequential(nn.Linear(10 if calibrated else 6, 32, False), nn.SiLU(), nn.Linear(32, 1, False))
 
     def addresses(self, ids):
         # Código inyectivo de 56 bits. El índice y la etiqueta juntos recuperan
@@ -765,13 +798,17 @@ class PrefixMemory(nn.Module):
         prev = F.pad(ids, (3, 0)).unfold(1, 4, 1)
         a, b, c, d = prev.unbind(-1)
         pair = (c << 14) | d
-        keys = torch.stack((pair, (a << 42) | (b << 28) | pair), -1)
+        triple = (b << 28) | pair
+        quad = (a << 42) | triple
+        keys = torch.stack((pair, triple, quad) if self.calibrated else (pair, quad), -1)
         keys = ((keys ^ (keys >> 27)) * 15485863) & ((1 << 56) - 1)
         keys = keys ^ (keys >> 25)
         pos = torch.arange(ids.size(1), device=ids.device)
         ok = (c != self.eos) & (d != self.eos) & (pos >= 1)
-        valid = torch.stack((ok, ok & (a != self.eos) & (b != self.eos) & (pos >= 3)), -1)
-        index = (keys & ((1 << self.bits) - 1)) + (torch.arange(2, device=ids.device) << self.bits)
+        ok3 = ok & (b != self.eos) & (pos >= 2)
+        ok4 = ok3 & (a != self.eos) & (pos >= 3)
+        valid = torch.stack((ok, ok3, ok4) if self.calibrated else (ok, ok4), -1)
+        index = (keys & ((1 << self.bits) - 1)) + (torch.arange(self.orders, device=ids.device) << self.bits)
         return index, keys >> self.bits, valid
 
     @torch.no_grad()
@@ -781,7 +818,7 @@ class PrefixMemory(nn.Module):
             raise RuntimeError("Memoria congelada durante la evaluación")
         index, tag, valid = self.addresses(rows[:, :-1])
         parity = (torch.arange(len(rows), device=rows.device) + start) % 2
-        index = index + (parity[:, None, None] << (self.bits + 1))
+        index = index + parity[:, None, None] * self.stride
         target = rows[:, 1:, None].long().expand_as(index)
         # Orden estable y una escritura por dirección también en CUDA.
         idx, order = index.masked_fill(~valid, -1).flatten().sort(stable=True)
@@ -795,6 +832,9 @@ class PrefixMemory(nn.Module):
         seen = ((old >> 20) & 63) * hit
         candidate = torch.where(votes == 0, target, old & 16383)
         votes = torch.where(candidate == target, votes + 1, votes - 1).clamp_max(63)
+        if self.calibrated:
+            # Empate: conservar el último sucesor con confianza cero como señal para la red.
+            candidate = torch.where(votes == 0, target, candidate)
         self.slots[idx] = (tag << 26) | ((seen + 1).clamp_max(63) << 20) | (votes << 14) | candidate
 
     def lookup(self, ids, parity=None):
@@ -803,10 +843,11 @@ class PrefixMemory(nn.Module):
             banks = torch.arange(2, device=ids.device)
         else:
             banks = (1 - parity.long()).view(-1, 1, 1, 1)
-        stored = self.slots[idx.unsqueeze(-1) + (banks << (self.bits + 1))]
+        stored = self.slots[idx.unsqueeze(-1) + banks * self.stride]
         votes = ((stored >> 14) & 63).float()
         seen = ((stored >> 20) & 63).float()
-        hit = valid.unsqueeze(-1) & ((stored >> 26) == tag.unsqueeze(-1)) & (votes > 0)
+        available = seen > 0 if self.calibrated else votes > 0
+        hit = valid.unsqueeze(-1) & ((stored >> 26) == tag.unsqueeze(-1)) & available
         return stored & 16383, votes, seen, hit
 
     def forward(self, logits, hidden, ids, parity):
@@ -814,6 +855,11 @@ class PrefixMemory(nn.Module):
         indices = candidate.flatten(-2)
         base = logits.detach().gather(-1, indices).float().view_as(votes)
         context = self.context(hidden).float().unsqueeze(-1).expand_as(votes)
+        if self.calibrated:
+            features = self.evidence(logits, ids, candidate, votes, seen, hit, base, context)
+            raw = self.score(features).squeeze(-1).float()
+            delta = self.combine(raw, hit)
+            return logits.scatter_add_(-1, indices, delta.flatten(-2).to(logits.dtype))
         features = torch.stack((
             torch.ones_like(base), seen.log1p(), votes.log1p(),
             votes / seen.clamp_min(1), base * 0.1, context,
@@ -822,6 +868,33 @@ class PrefixMemory(nn.Module):
         # duplicar el refuerzo si ambos predicen el mismo sucesor en evaluación.
         delta = 4 * self.score(features).squeeze(-1).float().tanh() * hit / hit.size(-1)
         return logits.scatter_add_(-1, indices, delta.flatten(-2).to(logits.dtype))
+
+    def evidence(self, logits, ids, candidate, votes, seen, hit, base, context):
+        # Certeza relativa al máximo de la red. Invariante a desplazar todos los logits.
+        best = logits.detach().amax(-1).float()[:, :, None, None]
+        relative = ((base - best) * 0.1).clamp_min(-5)
+        order = torch.arange(3, device=ids.device, dtype=torch.float32).view(1, 1, 3, 1)
+        agree = candidate.unsqueeze(3).eq(candidate.unsqueeze(2)) & hit.unsqueeze(2)
+        consensus = (agree.sum(3).float() - 1) * 0.5
+        # Aciertos de la misma tabla ya revelados en el documento, nunca del objetivo actual.
+        prev = (candidate[:, :-1] == ids[:, 1:, None, None]) & hit[:, :-1]
+        prev &= ids[:, 1:, None, None] != self.eos
+        streak = F.pad(prev, (0, 0, 0, 0, 1, 0))
+        length = streak.float()
+        for _ in range(3):
+            streak = streak & F.pad(streak[:, :-1], (0, 0, 0, 0, 1, 0))
+            length = length + streak.float()
+        return torch.stack((
+            torch.ones_like(base), order.expand_as(base), seen.log1p(), votes.log1p(),
+            votes / (seen + 1), relative, (relative == 0).float(), consensus, length * 0.25, context,
+        ), -1)
+
+    @staticmethod
+    def combine(raw, hit):
+        # Promedio por orden solo entre bancos disponibles. Acotar la suma de
+        # los cambios por posición aunque varios órdenes propongan el mismo ID.
+        weighted = raw.tanh() * hit / hit.sum(-1, keepdim=True).clamp_min(1)
+        return 8 * weighted / weighted.abs().sum((-1, -2), keepdim=True).clamp_min(1)
 
 
 class QwenMiniLM(PreTrainedModel):
@@ -881,6 +954,8 @@ class QwenMiniLM(PreTrainedModel):
                     self.confidence = nn.Linear(5 * orders, 2 + orders, False)
                 self.value_mix = nn.Parameter(torch.full((c.num_hidden_layers - 1 - int(c.v5),), -2.0))
         self.layers = nn.ModuleList(Block(c) for _ in range(c.num_hidden_layers))
+        if c.dual_residual:
+            self.stream_angles = nn.Parameter(torch.zeros(c.num_hidden_layers, d))
         if c.v41 or c.v51:
             first = self.layers[0].moe
             first.register_buffer("router_center", torch.zeros(d))
@@ -907,7 +982,9 @@ class QwenMiniLM(PreTrainedModel):
         self.pointer_mix = nn.Linear(d, c.pointer_heads, False)
         self.gate = nn.Linear(d, 1, False)
         if c.prefix_bits:
-            self.prefix = PrefixMemory(c.prefix_bits, d, c.eos_token_id)
+            self.prefix = PrefixMemory(c.prefix_bits, d, c.eos_token_id, c.calibrated_prefix)
+        if c.boundary_prior:
+            self.register_buffer("forbidden", torch.zeros(c.vocab_size, (c.vocab_size + 7) // 8, dtype=torch.uint8))
         self.post_init()
         if c.prefix_bits:
             nn.init.zeros_(self.prefix.score[-1].weight)
@@ -1117,6 +1194,7 @@ class QwenMiniLM(PreTrainedModel):
         first_v = None
         snapshots = []
         n_layers = len(self.layers)
+        side = torch.zeros_like(x) if c.dual_residual else None
         for i, layer in enumerate(self.layers):
             if c.x0_residual:
                 lam = self.x0_lambdas[i].to(x.dtype)
@@ -1154,7 +1232,7 @@ class QwenMiniLM(PreTrainedModel):
             is_global = not c.swa_window or (i + 1) % 3 == 0 or i == n_layers - 1
             layer_mask = mask if is_global else local_mask
             layer_ve = ve_tables[i % self.n_ve] if ve_tables is not None else None
-            x, v = layer(
+            outputs = layer(
                 x,
                 ple[i],
                 cos,
@@ -1168,6 +1246,11 @@ class QwenMiniLM(PreTrainedModel):
                 load,
                 layer_ve,
             )
+            if c.dual_residual:
+                x, v, contrast = outputs
+                x, side = rotate_streams(x, side + contrast, self.stream_angles[i])
+            else:
+                x, v = outputs
             if c.depth_readout and i + 1 in self.depth_layers:
                 snapshots.append(x)
             if c.v31 and anchor:
@@ -1231,6 +1314,19 @@ class QwenMiniLM(PreTrainedModel):
             logits = self.prefix(logits, vocab_x, ids, row_parity)
         return logits, copy, gate
 
+    def probabilities(self, ids, logits, copy, gate):
+        prob = logits.float().softmax(-1) * (-gate).sigmoid().unsqueeze(-1)
+        prob.scatter_add_(-1, ids[:, None, :].expand_as(copy), copy * gate.sigmoid().unsqueeze(-1))
+        if self.config.boundary_prior and not self.training:
+            # Ajuste fijo sobre la mezcla completa. Mantener soporte positivo
+            # incluso si la entrada proviene de una tokenización no canónica.
+            bits = self.forbidden[ids].unsqueeze(-1)
+            shifts = torch.arange(8, device=ids.device, dtype=torch.uint8)
+            mask = ((bits >> shifts) & 1).flatten(-2)[..., :prob.size(-1)].bool()
+            prob = torch.where(mask, prob * math.exp(-7), prob)
+            prob = prob / prob.sum(-1, keepdim=True)
+        return prob
+
     def objective(
         self,
         ids,
@@ -1251,8 +1347,12 @@ class QwenMiniLM(PreTrainedModel):
             ce = F.cross_entropy(logits.flatten(0, 1).float(), y.flatten(), reduction="none").view_as(y)
             if return_z:
                 z = ce + logits.gather(-1, y.unsqueeze(-1)).squeeze(-1).float()
-        match = (copy * (ids[:, None, :] == y[:, :, None])).sum(-1)
-        nll = -torch.logaddexp(F.logsigmoid(-gate) - ce, F.logsigmoid(gate) + match.clamp_min(1e-30).log())
+        if self.config.boundary_prior and not self.training:
+            prob = self.probabilities(ids, logits, copy, gate)
+            nll = -prob.gather(-1, y.unsqueeze(-1)).squeeze(-1).clamp_min(1e-38).log()
+        else:
+            match = (copy * (ids[:, None, :] == y[:, :, None])).sum(-1)
+            nll = -torch.logaddexp(F.logsigmoid(-gate) - ce, F.logsigmoid(gate) + match.clamp_min(1e-30).log())
         if return_rows:
             if not return_z:
                 raise ValueError("El diagnóstico por fila requiere return_z")
@@ -1299,12 +1399,7 @@ class QwenMiniLM(PreTrainedModel):
         if attention_mask is not None and not attention_mask[:, 0].all():
             raise ValueError("Se requiere relleno a la derecha")
         logits, copy, gate = self.distributions(input_ids)
-        prob = logits.float().softmax(-1) * (-gate).sigmoid().unsqueeze(-1)
-        prob.scatter_add_(
-            -1,
-            input_ids[:, None, :].expand_as(copy),
-            copy * gate.sigmoid().unsqueeze(-1),
-        )
+        prob = self.probabilities(input_ids, logits, copy, gate)
         logp = prob.clamp_min(1e-38).log()
         loss = None if labels is None else F.nll_loss(logp[:, :-1].flatten(0, 1), labels[:, 1:].flatten())
         return CausalLMOutput(loss=loss, logits=logp)
