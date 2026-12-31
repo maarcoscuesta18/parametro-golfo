@@ -16,8 +16,8 @@ import pyarrow.parquet as pq
 import torch
 import torch.distributed as dist
 from huggingface_hub import hf_hub_download
-from modeling_qwen_moe import QwenMiniConfig, QwenMiniLM, grouped_backend
-from optim import NorMuonV5MoE, router_rate, wsd
+from modeling_qwen_moe import CE_CHUNK, QwenMiniConfig, QwenMiniLM, grouped_backend
+from optim import NorMuonV5MoE, router_rate
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.parallel import DistributedDataParallel
 from transformers import PreTrainedTokenizerFast
@@ -32,6 +32,7 @@ SPARSE_ROWS = 1_680_000
 V2_ROWS = 864_000
 V3_ROWS = 720_000
 V4_ROWS = 680_000
+V5_ROWS = 750_000
 SHARD = "data/train-00000-of-00004.parquet"
 SHARD_SHA256 = "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766"
 
@@ -80,21 +81,73 @@ V4 = {
     "top_k": 3,
     "integral_router": True,
 }
+V5 = {
+    **V4,
+    "v5": True,
+    "num_hidden_layers": 18,
+    "num_attention_heads": 6,
+    "num_experts": 48,
+    "expert_size": 224,
+    "shared_size": 352,
+    "buckets": 262144,
+    "memory_dim": 48,
+    "ple_dim": 32,
+}
+V51 = {
+    **V5,
+    "v51": True,
+    "depth_readout": True,
+    "swa_window": 256,
+    "relu2_experts": True,
+    "rosa": True,
+    "value_embeds": True,
+    "x0_residual": True,
+    "num_attention_heads": 8,
+    "num_experts": 80,
+    "top_k": 5,
+    "expert_size": 208,
+    "shared_size": 256,
+    "buckets": 262144,
+}
 # Coeficientes proporcionales a cuota del examen / cuota del corpus (multiplicados por 7).
 ROUTER_WEIGHTS = {"es": 4, "ca": 14, "gl": 14, "eu": 14}
+LANG_IDS = {lang: i for i, lang in enumerate(ROUTER_WEIGHTS)}
+LANG_BASE = (1.0, math.sqrt(14 / 4), math.sqrt(14 / 4), math.sqrt(14 / 4))
+# Pesos relativos alineados con BPB por idioma (amortiguados al ~84 % para contener sobreajuste en repetición).
+LANG_TARGET = (1.0, 3.40, 2.90, 3.40)
+PILOT_ROWS = 60_000
+PILOT_VALIDATION_ROWS = 2_000
 
 
-def token_forms(tokenizer):
-    """IDs equivalentes y sufijos de tres caracteres derivados del tokenizador oficial."""
-    canonical, endings, pairs = {}, {}, []
+def v51_lang_weights(i, steps, *, ramp=True):
+    """Interpola desde sqrt(4/14) hasta pesos alineados con bytes/token en la segunda mitad."""
+    if not ramp:
+        return LANG_BASE
+    progress = (i + 1) / steps
+    alpha = min(1.0, max(0.0, (progress - 0.50) / 0.40))
+    return tuple(base + alpha * (target - base) for base, target in zip(LANG_BASE, LANG_TARGET, strict=True))
+
+
+def token_forms(tokenizer, *, extended=False):
+    """IDs equivalentes y sufijos (y raíz/forma sin tildes en V5.1) derivados del tokenizador oficial."""
+    canonical, endings, stems, folded_map, rows_out = {}, {}, {}, {}, []
     special = set(tokenizer.all_special_ids)
     for token in range(len(tokenizer)):
         raw = tokenizer.decode([token], clean_up_tokenization_spaces=False)
         text = unicodedata.normalize("NFKC", raw).strip().casefold()
         if not text or "\ufffd" in text or token in special:
             text = (token,)
-        pairs.append((canonical.setdefault(text, token), endings.setdefault(text[-3:], token)))
-    return torch.tensor(pairs, dtype=torch.long)
+            fold = (token,)
+            stem_key = (token,)
+        else:
+            fold = "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
+            fold = fold or text
+            stem_key = fold[:3]
+        pair = (canonical.setdefault(text, token), endings.setdefault(text[-3:], token))
+        if extended:
+            pair += (stems.setdefault(stem_key, token), folded_map.setdefault(fold, token))
+        rows_out.append(pair)
+    return torch.tensor(rows_out, dtype=torch.long)
 
 
 # La selección se mantiene explícita para poder reproducir el control con --recipe original.
@@ -114,7 +167,12 @@ SPARSE_TRIALS = {
     "higher": {"lr_experts": 0.016},
     "balance": {"gamma": 0.005, "aux": 0.01},
     "fast_balance": {"lr_experts": 0.016, "gamma": 0.005, "aux": 0.01},
-    "fast_router": {"lr_experts": 0.016, "lr_router": 0.0005, "gamma": 0.005, "aux": 0.01},
+    "fast_router": {
+        "lr_experts": 0.016,
+        "lr_router": 0.0005,
+        "gamma": 0.005,
+        "aux": 0.01,
+    },
     "memory": {"lr_ple": 0.0042, "lr_lexical": 0.010},
     "trunk": {"lr_muon": 0.008, "beta2": 0.98, "wd_muon": 0.01},
     "cooldown": {"cooldown": 0.35},
@@ -146,12 +204,17 @@ def plan(batch=40, world=1, *, profile="base"):
         "v31": V3_ROWS,
         "v4": V4_ROWS,
         "v41": V4_ROWS,
+        "v5": V5_ROWS,
+        "v51": V5_ROWS,
+        "v51_pilot": PILOT_ROWS,
     }[profile]
     if profile in ("v4", "v41") and not SHARD_ROWS <= count <= 750_000:
         raise ValueError("V4 requiere entre 500.000 y 750.000 lecturas")
     if batch < 1 or count % batch or world < 1 or batch % world:
         raise ValueError(f"--lote debe dividir {count} y ser múltiplo del número de GPU")
     steps = count // batch
+    if profile == "v51_pilot":
+        return batch, steps, {}
     if steps % 20:
         raise ValueError("Se necesitan pasos múltiplos de 20 para los cinco cortes exactos")
     return batch, steps, {steps * p // 100: p for p in (10, 25, 50, 75, 100)}
@@ -174,11 +237,17 @@ def digest(path):
 def row_counts(count):
     """Lecturas acumuladas, incluidas las repeticiones en el mismo orden."""
     unique = min(count, SHARD_ROWS)
-    return {"filas": count, "filas_distintas": unique, "filas_repetidas": count - unique}
+    return {
+        "filas": count,
+        "filas_distintas": unique,
+        "filas_repetidas": count - unique,
+    }
 
 
-def row_chunks(start, stop, *, with_lang=False):
+def row_chunks(start, stop, *, with_lang=False, lang_ids=False):
     """Intervalo absoluto [start, stop). Cada pasada empieza en la primera fila del mismo fichero."""
+    if lang_ids and not with_lang:
+        raise ValueError("Se necesitan idiomas para el diagnóstico")
     if not 0 <= start < stop <= SPARSE_ROWS:
         raise ValueError("Prefijo de entrenamiento fuera del plan")
     path = hf_hub_download(DATA, SHARD, repo_type="dataset", revision=REV)
@@ -207,6 +276,9 @@ def row_chunks(start, stop, *, with_lang=False):
                     if with_lang:
                         langs = table.column("lang").slice(first - offset, last - first).to_pylist()
                         weights = torch.tensor([ROUTER_WEIGHTS[k] for k in langs], dtype=chunk.dtype)
+                        if lang_ids:
+                            ids = torch.tensor([LANG_IDS[k] for k in langs], dtype=chunk.dtype)
+                            chunk = torch.cat((chunk, ids[:, None]), dim=1)
                         chunk = torch.cat((chunk, weights[:, None]), dim=1)
                     yield chunk
                 offset = end
@@ -217,10 +289,10 @@ def rows(count):
     return torch.cat(list(row_chunks(0, count)))
 
 
-def training_batches(start, stop, batch, *, with_lang=False):
+def training_batches(start, stop, batch, *, with_lang=False, lang_ids=False):
     """Pasos en [start, stop). Un lote puede cruzar grupos o pasadas."""
     pending = None
-    for chunk in row_chunks(start * batch, stop * batch, with_lang=with_lang):
+    for chunk in row_chunks(start * batch, stop * batch, with_lang=with_lang, lang_ids=lang_ids):
         if pending is not None:
             chunk = torch.cat((pending, chunk))
         end = len(chunk) // batch * batch
@@ -235,7 +307,20 @@ def param_counts(model):
     c = model.config
     total = sum(p.numel() for p in model.parameters())
     inactive_experts = c.num_experts - c.top_k
-    inactive = sum(inactive_experts * 3 * c.hidden_size * c.expert_size for _ in model.layers)
+    ffn_mats = 2 if c.relu2_experts else 3
+    inactive = sum(inactive_experts * ffn_mats * c.hidden_size * c.expert_size for _ in model.layers)
+    if c.v5:
+        # V5.1 consulta dos filas de ancho mitad por banco, más tablas VE y ROSA por índice.
+        tables = [
+            (model.tokens, 1),
+            (model.ple, 1),
+            (model.lexical, 16 if c.v51 else 8),
+        ]
+        if c.value_embeds:
+            tables.append((model.value_embeds, 1))
+        if c.rosa:
+            tables.extend(((model.rosa_embed, 1), (model.rosa_len, 1), (model.rosa_dist, 1)))
+        inactive += sum((table.num_embeddings - rows) * table.embedding_dim for table, rows in tables)
     return total, total - inactive
 
 
@@ -249,22 +334,62 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
     d, layers = c.hidden_size, c.num_hidden_layers
     router = d * c.num_experts * layers
     pointer = d * (3 * ptr_total + c.pointer_heads + 1)
-    lookup = sum(table.weight.numel() for table in (model.tokens, model.ple, model.lexical))
+    tables = [model.tokens, model.ple, model.lexical]
+    if c.value_embeds:
+        tables.append(model.value_embeds)
+    if c.rosa:
+        tables.extend((model.rosa_embed, model.rosa_len, model.rosa_dist))
+    lookup = sum(table.weight.numel() for table in tables)
+    attention_width = c.num_attention_heads * c.head_dim
+    active_lookup = (
+        d
+        + layers * c.ple_dim
+        + 8 * c.memory_dim
+        + (model.n_ve * c.num_key_value_heads * c.head_dim if c.value_embeds else 0)
+        + (3 * 128 if c.rosa else 0)
+        if c.v5
+        else lookup
+    )
     ns, scalar = opt.costs()
     adam = sum(p.numel() for group in opt.adam.param_groups for p in group["params"])
     # Cotas por canal, activación, puntuación de atención, experto y logit (ida y vuelta).
-    allowance = layers * (384 * d + 48 * c.top_k * c.expert_size + 32 * c.num_attention_heads * T + 256 * c.num_experts)
+    ffn_allow = 32 if c.relu2_experts else 48
+    allowance = layers * (
+        384 * d + ffn_allow * c.top_k * c.expert_size + 32 * c.num_attention_heads * T + 256 * c.num_experts
+    )
     allowance += 48 * (c.vocab_size + c.pointer_heads * T) + 128 * d
-    # Reserva para teselas causales de 128, incluida la diagonal completa.
-    padded = ((T + 127) // 128) * 128
-    extra = padded * (padded + 128) - T * (T + 1)
+    # Atención causal global o híbrida SWA + teselas de 128 (incluida la diagonal completa).
+    n_global = sum(1 for i in range(layers) if not c.swa_window or (i + 1) % 3 == 0 or i == layers - 1)
+    n_local = layers - n_global
+    global_pairs = T * (T + 1) // 2
+    local_pairs = (
+        c.swa_window * T - c.swa_window * (c.swa_window - 1) // 2
+        if c.swa_window and c.swa_window < T
+        else global_pairs
+    )
+    total_pairs = n_global * global_pairs + n_local * local_pairs
+    n_tiles = (T + 127) // 128
+    global_tile_pairs = (n_tiles * (n_tiles + 1) // 2) * 128 * 128
+    if c.swa_window and c.swa_window < T:
+        w_tiles = (c.swa_window + 127) // 128 + 1
+        local_tile_pairs = sum(min(r + 1, w_tiles) for r in range(n_tiles)) * 128 * 128
+    else:
+        local_tile_pairs = global_tile_pairs
+    extra_pairs = n_global * (global_tile_pairs - global_pairs) + n_local * (local_tile_pairs - local_pairs)
+    # Flex separa dQ y dK/dV. Cada rama recalcula QK y ambas calculan dP,
+    # lo que añade dos QK y un dP a las seis multiplicaciones habituales.
+    recompute = 3 if c.v5 else 1
     parts = {
-        "modelo": 6 * (n_active - lookup - router - pointer) * tokens,
+        "modelo": 6 * (n_active - active_lookup - router - pointer) * tokens,
         "router": 6 * router * tokens,
         "puntero": 6 * (pointer + T * ptr_total) * tokens,
-        "atencion": 6 * (T + 1) * d * layers * tokens,
-        "flash_recomputacion": (T + 1) * d * layers * tokens,
-        "reserva_teselas": 7 * extra * d * layers * (tokens // T),
+        "atencion": 12 * total_pairs * attention_width * (tokens // T),
+        "flex_recomputacion" if c.v5 else "flash_recomputacion": 2
+        * recompute
+        * total_pairs
+        * attention_width
+        * (tokens // T),
+        "reserva_teselas": 2 * (6 + recompute) * extra_pairs * attention_width * (tokens // T),
         "escalares_modelo": allowance * tokens,
         "normuon_ns": ns * steps,
         "normuon_escalares": scalar * steps,
@@ -275,7 +400,7 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
     if c.v3:
         # Las proyecciones del experto compartido y los nuevos módulos ya están en n_active.
         # Reservas adicionales por canal y por pareja de posiciones (máscaras y mezcla de sufijos).
-        parts["canon_puertas_saltos"] = layers * (128 * d + 48 * c.expert_size + 32 * c.num_experts) * tokens
+        parts["canon_puertas_saltos"] = layers * (128 * d + ffn_allow * c.expert_size + 32 * c.num_experts) * tokens
         parts["sufijos"] = 128 * T * tokens
         parts["memoria_lexica"] = (512 + 128 * 6 * c.memory_dim) * tokens
     if c.v31:
@@ -289,9 +414,36 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
         ) * steps * opt.world
     if c.v4:
         parts["bancos_y_mezcla"] = (128 * T + 128 * 8 * c.memory_dim + 4096) * tokens
+    diagnostics = {}
+    if c.v5:
+        dense = sum(p.numel() for group in opt.mix.param_groups for p in group["params"])
+        parts["ademamix"] = 48 * dense * steps * opt.world
+        parts["canon_xsa_dropout"] = (160 * d + ffn_allow * c.shared_size + 64 * attention_width) * layers * tokens
+        parts["recencia_mascara_z"] = (96 * T + 16 * c.vocab_size + 32 * active_lookup) * tokens
+        parts["sufijos_puntero"] = (16 + 16 * c.pointer_heads) * T * tokens
+        parts["ema_control"] = 3 * layers * c.num_experts * steps
+        diagnostics = {
+            "parametros_tablas": lookup,
+            "tablas_por_token": active_lookup,
+            "activos_sin_tablas": n_active - active_lookup,
+            "flops_6nd_con_tokens": 6 * (n_active - active_lookup + model.tokens.weight.numel()) * tokens,
+            "flops_6nd_con_tablas_completas": 6 * (n_active - active_lookup + lookup) * tokens,
+        }
+    if c.v51:
+        parts["indices_dobles"] = 1024 * tokens
+        parts["mezcla_rutas_fp32"] = 16 * d * layers * c.top_k * tokens
+        parts["recomputacion_ce"] = 32 * c.vocab_size * tokens
+        if c.depth_readout:
+            parts["lectura_profundidad"] = (192 * d + 128) * tokens
+        if c.rosa:
+            parts["rosa"] = (32 * T + 64 * 128) * tokens
+        if c.value_embeds:
+            parts["value_embeds"] = 32 * layers * c.num_key_value_heads * c.head_dim * tokens
+        if c.x0_residual:
+            parts["x0_residual"] = 16 * layers * d * tokens
     flops_6nd_activos = 6 * n_active * tokens
     flops_total = sum(parts.values())
-    if max(flops_6nd_activos, flops_total) > 3 * 10**17:
+    if max(flops_6nd_activos, flops_total, diagnostics.get("flops_6nd_con_tokens", 0)) > 3 * 10**17:
         raise ValueError(
             f"Fuera del presupuesto de MiniGolfo: 6ND_act={flops_6nd_activos:.3e}, total={flops_total:.3e}"
         )
@@ -302,14 +454,78 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
         "flops_6nd_activos": flops_6nd_activos,
         "flops": flops_total,
         "desglose": parts,
+        **diagnostics,
     }
 
 
-def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma, profile="base"):
+def make_cfg(
+    net,
+    opt,
+    *,
+    seed,
+    batch_size,
+    micro,
+    steps,
+    cuts,
+    compile_attn,
+    gamma,
+    profile="base",
+    lang_ramp=False,
+):
     c = net.config
     return dict(
-        arquitectura=f"qwen-mini-moe-{profile}" if profile in ("v2", "v3", "v31", "v4", "v41") else "qwen-mini-moe",
+        arquitectura=f"qwen-mini-moe-{profile}"
+        if profile in ("v2", "v3", "v31", "v4", "v41", "v5", "v51", "v51_pilot")
+        else "qwen-mini-moe",
+        **(
+            {
+                "shared_size": c.shared_size,
+                "mezcla_expertos": "sigmoide_normalizada" if c.v51 else "softmax",
+                "carga_ema_ponderada": 0.12,
+                "atencion": f"flex_hibrida_swa{c.swa_window}_soft_xsa"
+                if c.swa_window
+                else "flex_causal_documento_soft_xsa",
+                "puntero_sufijos": True,
+                "wd_cauteloso": True,
+                "ademamix": [
+                    {
+                        "lr": g["peak"],
+                        "wd": g["weight_decay"],
+                        "betas": list(g["betas"]),
+                        "alpha": g["alpha"],
+                        "rampa": g["ramp"],
+                    }
+                    for g in opt.mix.param_groups
+                ],
+                "z_loss": 1e-4,
+                "dropout_por_etapa": V5_DROPOUT,
+            }
+            if c.v5
+            else {}
+        ),
         **({"control_router": "integral" if c.integral_router else "signo"} if c.v4 else {}),
+        **(
+            {
+                "filas_por_banco": 2,
+                "combinaciones_expertos": math.comb(c.num_experts, c.top_k),
+                "aux_router": "paso_anterior_exacto",
+                "bloque_ce": CE_CHUNK,
+                "lectura_profundidad": list(net.depth_layers) if c.depth_readout else [],
+                "capas_lexicas": list(net.lex_layers),
+                "swa_window": c.swa_window,
+                "relu2_experts": c.relu2_experts,
+                "rosa": c.rosa,
+                "value_embeds": c.value_embeds,
+                "x0_residual": c.x0_residual,
+                "polar_express": opt.polar,
+                "wd_lexical_tocado": opt.wd_lexical,
+                "wd_lexical": opt.wd_lexical,
+                "rampa_idioma": bool(lang_ramp),
+                "cooldown_aux": opt.cooldown,
+            }
+            if c.v51
+            else {}
+        ),
         **(
             {
                 "mezcla_expertos": "sigmoide_normalizada",
@@ -330,14 +546,22 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
                 "lex_dropout": c.lex_dropout,
                 "pesos_router": ROUTER_WEIGHTS,
                 "sufijos": [1, 2, 3, 4, 6] if c.v31 else [1, 2, 3],
-                **({"muon_ple": opt.muon_ple, "nll": "sqrt_pesos_router_lote", "residuo_v": True} if c.v31 else {}),
-                "canon_retardos": 2,
+                **(
+                    {
+                        "muon_ple": opt.muon_ple,
+                        "nll": "rampa_bpb_idioma_lote" if (c.v51 and lang_ramp) else "sqrt_pesos_router_lote",
+                        "residuo_v": True,
+                    }
+                    if c.v31
+                    else {}
+                ),
+                "canon_retardos": 6 if c.v5 else 2,
                 "saltos": c.num_hidden_layers // 2,
             }
             if c.v3
             else {}
         ),
-        etapa="minigolfo",
+        etapa="piloto" if profile == "v51_pilot" else "minigolfo",
         semilla=seed,
         lote=batch_size,
         micro=micro,
@@ -362,17 +586,23 @@ def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, ga
         pointer_dim=c.pointer_dim,
         aux_loss_coef=c.aux_loss_coef,
         router_gamma=gamma,
-        optimizador="adamw" if opt.adam_only else "normuon-v6-adamw" if opt.v6 else "normuon-v5-adamw",
+        optimizador="normuon-v7-ademamix-adamw"
+        if c.v5
+        else "adamw"
+        if opt.adam_only
+        else "normuon-v6-adamw"
+        if opt.v6
+        else "normuon-v5-adamw",
         wsd={
             "warmup": opt.warmup,
             "estable": 1 - opt.warmup - opt.cooldown,
             "cooldown": opt.cooldown,
-            "caida": "1-sqrt",
-            "final": 0.03,
+            "caida": opt.lr_decay,
+            "final": opt.floor,
         },
         router_taper=opt.taper,
         clip=1.0,
-        ema_min=0.005,
+        ema_min=0.002 if c.v5 else 0.005,
         adamw=[
             {
                 "lr": g["peak"],
@@ -468,11 +698,96 @@ def export(out, name, net, tok, ema):
     print("checkpoint", name, flush=True)
 
 
-def backward_step(forward, batch, micro, rank, world, device, bf16, aux_coef, *, with_lang=False):
+V5_DROPOUT = {"primera": [0.10, 0.02], "repeticion": [0.14, 0.03], "final": [0.05, 0.0]}
+
+
+def v5_schedule(net, i, steps, batch, cooldown):
+    phase = "final" if i >= steps * 9 // 10 else "repeticion" if i * batch >= SHARD_ROWS else "primera"
+    net.lex_dropout, residual = V5_DROPOUT[phase]
+    for layer in net.layers:
+        layer.resid_dropout = layer.moe.routed_dropout = residual
+    return 1e-4 * min(1.0, (steps - i - 1) / (steps * cooldown))
+
+
+def raw_metrics(totals):
+    """NLL sin pesos por idioma y pasada. Cada fila aporta exactamente T predicciones."""
+    data = totals.reshape(2, len(LANG_IDS), 2).tolist()
+    report = {}
+    nats, count = 0.0, 0
+    for phase, values in zip(("primera", "repeticion"), data):
+        groups = {}
+        for language, (loss, rows_seen) in zip(LANG_IDS, values):
+            if rows_seen:
+                groups[language] = {
+                    "tokens": int(rows_seen) * T,
+                    "nll": loss / rows_seen,
+                }
+                nats += loss
+                count += int(rows_seen)
+        if groups:
+            report[phase] = groups
+    return {"nll_sin_pesos": nats / count, "nll_por_idioma": report}
+
+
+@torch.no_grad()
+def pilot_validation(net, tok, samples, device, micro):
+    """Solo para pilotos. Las filas siguientes del corpus nunca se usan para actualizar estos pesos."""
+    net.eval()
+    sums = torch.zeros(len(LANG_IDS), device=device)
+    sizes = torch.zeros(len(LANG_IDS), dtype=torch.long)
+    for batch in samples.split(micro):
+        x = batch[:, :T].to(device, dtype=torch.long)
+        y = batch[:, 1 : T + 1]
+        labels = batch[:, -2].long()
+        *_, raw = net(x, targets=y.to(device, dtype=torch.long), return_z=True, return_rows=True)
+        sums.index_add_(0, labels.to(device), raw.float() * T)
+        lengths = [len(text.encode("utf-8")) for text in tok.batch_decode(y.tolist(), skip_special_tokens=True)]
+        sizes.index_add_(0, labels, torch.tensor(lengths))
+    if not sizes.gt(0).all() or not sums.isfinite().all():
+        raise ValueError("Validación del piloto incompleta")
+    bpb = (sums.cpu().double() / math.log(2) / sizes).tolist()
+    return {
+        "nll": sums.sum().item() / (len(samples) * T),
+        "bpb_aprox_idioma": dict(zip(LANG_IDS, bpb)),
+        "bpb_aprox": 0.4 * bpb[0] + 0.2 * sum(bpb[1:]),
+    }
+
+
+def backward_step(
+    forward,
+    batch,
+    micro,
+    rank,
+    world,
+    device,
+    bf16,
+    aux_coef,
+    *,
+    with_lang=False,
+    z_coef=None,
+    raw_totals=None,
+    start_row=0,
+    lang_weights=None,
+):
     # La media debe ser idéntica en todas las réplicas y microlotes.
-    weight_mean = batch[:, -1].float().sqrt().mean().to(device) if with_lang else None
+    has_lang_ids = raw_totals is not None or lang_weights is not None
+    if has_lang_ids and (not with_lang or batch.size(1) != T + 3):
+        raise ValueError("Faltan identificadores de idioma para la ponderación o el diagnóstico")
+    if raw_totals is not None and z_coef is None:
+        raise ValueError("Faltan datos para la NLL sin pesos")
+    lang_table = torch.tensor(lang_weights, dtype=torch.float32) if lang_weights is not None else None
+    if lang_table is not None:
+        weight_mean = lang_table[batch[:, -2].long()].mean().to(device)
+        lang_table_dev = lang_table.to(device)
+    else:
+        weight_mean = batch[:, -1].float().sqrt().mean().to(device) if with_lang else None
+        lang_table_dev = None
+    model = forward.module if isinstance(forward, DistributedDataParallel) else forward
+    global_aux = with_lang and aux_coef > 0 and model.config.v51
+    if global_aux:
+        router_mean = batch[:, -1].float().mean().to(device)
     chunks = batch[rank::world].split(micro)
-    losses = torch.zeros(2, device=device)
+    losses = torch.zeros(2 + int(z_coef is not None), device=device)
     for j, chunk in enumerate(chunks):
         xy = chunk.to(device, dtype=torch.long, non_blocking=True)
         kwargs = {}
@@ -480,21 +795,41 @@ def backward_step(forward, batch, micro, rank, world, device, bf16, aux_coef, *,
             kwargs["weight_mean"] = weight_mean
             kwargs["row_weights"] = xy[:, -1].float()
             xy = xy[:, :-1]
+            if has_lang_ids:
+                languages, xy = xy[:, -1], xy[:, :-1]
+                if raw_totals is not None:
+                    kwargs["return_rows"] = True
+                if lang_table_dev is not None:
+                    kwargs["loss_weights"] = lang_table_dev[languages]
         defer = world > 1 and j + 1 < len(chunks)
         with forward.no_sync() if defer else contextlib.nullcontext():
             with torch.autocast(device.type, torch.bfloat16, enabled=bf16):
+                if z_coef is not None:
+                    kwargs["return_z"] = True
                 result = forward(xy[:, :-1], targets=xy[:, 1:], return_aux=aux_coef > 0, **kwargs)
-                nll, aux = result if aux_coef else (result, result.new_zeros(()))
+                if raw_totals is not None:
+                    result, raw = result[:3], result[3]
+                    # El paso 8.334 puede incluir el final de la primera pasada y el inicio de la segunda.
+                    offsets = start_row + rank + world * (j * micro + torch.arange(len(chunk), device=device))
+                    groups = languages + len(LANG_IDS) * (offsets >= SHARD_ROWS).long()
+                    raw_totals.index_add_(0, groups, torch.stack((raw, torch.ones_like(raw)), 1).float())
+                terms = result if aux_coef or z_coef is not None else (result, result.new_zeros(()))
+                if global_aux:
+                    # El router promedia por peso dentro de cada microlote. Recuperar la media global.
+                    aux = terms[1] * (kwargs["row_weights"].mean() / router_mean)
+                    terms = (terms[0], aux, *terms[2:])
             scale = len(chunk) / len(batch)
-            total = nll + aux_coef * aux
+            total = terms[0] + aux_coef * terms[1]
+            if z_coef is not None:
+                total = total + z_coef * terms[2]
             (total * scale * world).backward()
-        losses.add_(torch.stack((nll.detach(), aux.detach())), alpha=scale)
+        losses.add_(torch.stack([term.detach() for term in terms]), alpha=scale)
     return losses
 
 
 def sync_router(net, world, gamma, log):
     if world > 1:
-        if net.config.v41:
+        if net.config.v41 or net.config.v51:
             dist.all_reduce(net.layers[0].moe._input_sum)
         for layer in net.layers:
             dist.all_reduce(layer.moe._load_counts)
@@ -518,13 +853,17 @@ def train(
     plan_only=False,
     resume_every=1250,
     tmp_dir=None,
+    lang_ramp=False,
 ):
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
     _, steps, cuts = plan(batch_size, world, profile=profile)
+    if profile == "v51_pilot" and (world != 1 or stop is not None):
+        raise ValueError("El piloto requiere una GPU y se ejecuta completo sin --hasta")
     micro = microbatch(batch_size, world, micro)
     stop = steps if stop is None else stop
-    if not 1 <= stop <= steps or resume_every < 1 or not 0 <= gamma < math.inf:
+    min_resume = 0 if profile in ("v51", "v51_pilot") else 1
+    if not 1 <= stop <= steps or resume_every < min_resume or not 0 <= gamma < math.inf:
         raise ValueError("--hasta, --resume-every o --router-gamma inválido")
     config = QwenMiniConfig(**(model_cfg or {}))
     options = dict(batch=batch_size, seed=seed, world=world, **(opt_cfg or {}))
@@ -542,6 +881,7 @@ def train(
             compile_attn=compile_attn,
             gamma=gamma,
             profile=profile,
+            lang_ramp=lang_ramp,
         )
     if plan_only:
         cfg.update(salida=str(out), hasta=stop, resume_every=resume_every)
@@ -571,20 +911,30 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         mm = grouped_backend(device, config.hidden_size, config.expert_size) if bf16 else None
         cfg["dispatch"] = "grouped_mm" if mm is not None else "packed"
         if main_rank:
-            print(f"V4 dispatch: {cfg['dispatch']}", flush=True)
-    cfg.update(gpu=torch.cuda.get_device_name(), precision="bf16" if bf16 else "fp32", sdpa=["flash", "efficient"])
+            print(f"MoE dispatch: {cfg['dispatch']}", flush=True)
+    cfg.update(
+        gpu=torch.cuda.get_device_name(),
+        precision="bf16" if bf16 else "fp32",
+        sdpa=["flash", "efficient"],
+    )
+    if config.v5:
+        cfg["sdpa"] = ["flex_attention"]
     if digest(TOKENIZER) != "05427ec66211f24c48911cfc0737fce4d4aca58e418d362741202d9639adbb55":
         raise ValueError("Tokenizador incorrecto")
     torch.manual_seed(cfg["semilla"])
     torch.set_float32_matmul_precision("highest")
     net = QwenMiniLM(config).to(device).train()
     tok = PreTrainedTokenizerFast(
-        tokenizer_file=str(TOKENIZER), bos_token="<bos>", eos_token="<eos>", clean_up_tokenization_spaces=False
+        tokenizer_file=str(TOKENIZER),
+        bos_token="<bos>",
+        eos_token="<eos>",
+        clean_up_tokenization_spaces=False,
     )
     if config.v3:
-        net.forms.copy_(token_forms(tok))
+        net.forms.copy_(token_forms(tok, extended=config.v51))
     opt = NorMuonV5MoE(net, **options)
     resume, log = out / "resume.pt", out / "log.jsonl"
+    pilot = cfg["etapa"] == "piloto"
     start, elapsed, pending, ema = 0, 0.0, None, None
     if (out / "resumen.json").exists():
         raise FileExistsError("La ejecución ya terminó")
@@ -602,7 +952,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         del saved
     if start > stop:
         raise ValueError("--hasta es anterior al paso guardado")
-    if cfg["compilar"]:
+    # En V5.1 se compila attn_sublayer completa (solo recompila dos veces al cambiar dropout).
+    if cfg["compilar"] and (not config.v5 or config.v51):
         for layer in net.layers:
             layer.attn_sublayer = torch.compile(layer.attn_sublayer, dynamic=False)
     # Los contadores son locales hasta el final de la acumulación; DDP no debe pisarlos.
@@ -621,19 +972,24 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         print(json.dumps(cfg), flush=True)
     if world > 1:
         dist.barrier()
-    data = training_batches(start, stop, batch_size, with_lang=config.v3)
+    data = training_batches(start, stop, batch_size, with_lang=config.v3, lang_ids=config.v51)
+    raw_totals = torch.zeros(2 * len(LANG_IDS), 2, device=device) if config.v51 else None
+    aux_cooldown = cfg.get("cooldown_aux", opt.cooldown)
     t0 = time.monotonic() - elapsed
     window = torch.zeros((), device=device)
     window_start = start
+    ema_last_step = start
     with log.open("a", buffering=1, encoding="utf-8") if main_rank else contextlib.nullcontext() as stream:
         for i in range(start, stop):
             step = i + 1
-            save = step % resume_every == 0 or step in cuts or step == stop
-            logging = step <= 3 or step % 25 == 0 or save
+            save = not pilot and ((resume_every > 0 and step % resume_every == 0) or step in cuts or step == stop)
+            logging = step <= 3 or step % 25 == 0 or save or step == stop
             if config.lex_dropout:
                 # Mismo descarte al reanudar un paso con la misma topología.
                 torch.cuda.manual_seed((cfg["semilla"] + i * world + rank) % 2**64)
             net.zero_grad(set_to_none=True)
+            z_coef = v5_schedule(net, i, steps, batch_size, aux_cooldown) if config.v5 else None
+            lang_w = v51_lang_weights(i, steps, ramp=cfg.get("rampa_idioma", False)) if config.v51 else None
             losses = backward_step(
                 forward,
                 next(data),
@@ -644,35 +1000,64 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                 bf16,
                 cfg["aux_loss_coef"],
                 with_lang=config.v3,
+                z_coef=z_coef,
+                raw_totals=raw_totals,
+                start_row=i * batch_size,
+                lang_weights=lang_w,
             )
             grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True)
             lr = opt.step(i, steps)
-            gamma = router_rate(step, steps, cfg["router_gamma"], opt.taper, opt.cooldown)
+            gamma = router_rate(step, steps, cfg["router_gamma"], opt.taper, aux_cooldown)
             stats = sync_router(net, world, gamma, logging and main_rank)
             window.add_(losses[0])
             if main_rank:
-                torch._foreach_lerp_(averages, params, max(1.0 / step, 0.005))
+                ema_rate = cfg["ema_min"]
+                in_tail = config.v51 and step > steps * 9 // 10
+                if in_tail:
+                    # Acelerar el seguimiento EMA en el último 10 % para evitar retardo tras el enfriamiento.
+                    tail = (step - steps * 9 // 10) / max(1, steps - steps * 9 // 10)
+                    ema_rate = ema_rate + tail * (0.015 - ema_rate)
+                # En la meseta de V5.1 actualizar cada 4 pasos con tasa equivalente 1-(1-r)^k (ahorra 70 % de HBM).
+                do_ema = (not config.v51) or step <= 100 or in_tail or save or (step - ema_last_step >= 4)
+                if do_ema:
+                    gap = max(1, step - ema_last_step)
+                    eff_rate = max(1.0 / step, ema_rate) if gap == 1 else 1.0 - (1.0 - max(1.0 / step, ema_rate)) ** gap
+                    torch._foreach_lerp_(averages, params, eff_rate)
+                    ema_last_step = step
             if logging:
                 peak = torch.tensor(torch.cuda.max_memory_allocated(), device=device)
                 if world > 1:
                     dist.all_reduce(losses)
                     dist.all_reduce(window)
+                    if raw_totals is not None:
+                        dist.all_reduce(raw_totals)
                     dist.all_reduce(peak, op=dist.ReduceOp.MAX)
                 if main_rank:
                     torch.cuda.synchronize()
                     elapsed = time.monotonic() - t0
-                    nll, aux = losses.tolist()
+                    nll, aux, *z = losses.tolist()
                     rec = dict(
                         paso=step,
                         tokens=step * batch_size * T,
                         **row_counts(step * batch_size),
                         perdida=nll,
                         perdida_media=window.item() / (step - window_start),
+                        **(raw_metrics(raw_totals) if raw_totals is not None else {}),
                         pasos_media=step - window_start,
                         perdida_aux=aux,
+                        **(
+                            {
+                                "z": z[0],
+                                "z_coef": z_coef,
+                                "lex_dropout": net.lex_dropout,
+                                "resid_dropout": net.layers[0].resid_dropout,
+                            }
+                            if config.v5
+                            else {}
+                        ),
                         grad=grad.item(),
                         lr=lr,
-                        lr_experts=lr if opt.adam_only else opt.lr_experts * wsd(i, steps, opt.warmup, opt.cooldown),
+                        lr_experts=lr if opt.adam_only else opt.lr_experts * opt.lr_scale(i, steps),
                         router_gamma=gamma,
                         segundos=elapsed,
                         vram_gib=peak.item() / 2**30,
@@ -682,6 +1067,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                     del rec["asignaciones_por_capa"]
                     print(json.dumps(rec, allow_nan=False), flush=True)
                 window.zero_()
+                if raw_totals is not None:
+                    raw_totals.zero_()
                 window_start = step
             if save:
                 if main_rank:
@@ -716,13 +1103,31 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             vram_max_gib=peak,
             vram_max_gb=peak * 2**30 / 1e9,
         )
+        if pilot:
+            samples = torch.cat(
+                list(
+                    row_chunks(
+                        PILOT_ROWS,
+                        PILOT_ROWS + PILOT_VALIDATION_ROWS,
+                        with_lang=True,
+                        lang_ids=True,
+                    )
+                )
+            )
+            summary["validacion_filas"] = len(samples)
+            summary["validacion"] = pilot_validation(net, tok, samples, device, cfg["micro"])
+            net.load_state_dict(ema)
+            summary["validacion_ema"] = pilot_validation(net, tok, samples, device, cfg["micro"])
         write_json(out / "resumen.json", summary)
         print(json.dumps(summary), flush=True)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--recipe", choices=("original", "tuned", *sorted(SPARSE_TRIALS.keys() | V2_TRIALS.keys())))
+    ap.add_argument(
+        "--recipe",
+        choices=("original", "tuned", *sorted(SPARSE_TRIALS.keys() | V2_TRIALS.keys())),
+    )
     profiles = ap.add_mutually_exclusive_group()
     profiles.add_argument(
         "--sparse",
@@ -753,16 +1158,52 @@ def main(argv=None):
         help="V3.1 con copia adaptativa, residuos V y NLL ponderada",
     )
     profiles.add_argument(
-        "--v4", dest="profile", action="store_const", const="v4", help="16 capas, MoE 32 top-3 y 680 M de tokens"
+        "--v4",
+        dest="profile",
+        action="store_const",
+        const="v4",
+        help="16 capas, MoE 32 top-3 y 680 M de tokens",
     )
     profiles.add_argument(
-        "--v41", dest="profile", action="store_const", const="v41", help="V4.1 con router adaptativo y NorMuon V6"
+        "--v41",
+        dest="profile",
+        action="store_const",
+        const="v41",
+        help="V4.1 con router adaptativo y NorMuon V6",
+    )
+    profiles.add_argument(
+        "--v5",
+        dest="profile",
+        action="store_const",
+        const="v5",
+        help="18 capas, top-3 de 48, NorMuon V7 y AdEMAMix",
+    )
+    profiles.add_argument(
+        "--v51",
+        dest="profile",
+        action="store_const",
+        const="v51",
+        help="18 capas, SWA-256 híbrida, ROSA, VE, ReLU² top-5/80 y Polar Express",
     )
     ap.add_argument("--router-sign", action="store_true", help="Control V4 con el sesgo de V3.1")
-    ap.add_argument("--muon-ple", action="store_true", help="NorMuon por capa en la tabla PLE de V3.1 o V4")
+    ap.add_argument(
+        "--no-depth-readout",
+        action="store_true",
+        help="Control V5.1 con lectura solo de la última capa",
+    )
+    ap.add_argument("--no-swa", action="store_true", help="Control V5.1 sin ventana deslizante híbrida")
+    ap.add_argument("--no-rosa", action="store_true", help="Control V5.1 sin inyección ROSA en el tronco")
+    ap.add_argument("--no-value-embeds", action="store_true", help="Control V5.1 sin Value Embeddings")
+    ap.add_argument("--no-relu2", action="store_true", help="Control V5.1 con expertos SwiGLU")
+    ap.add_argument("--lang-ramp", dest="lang_ramp", action=argparse.BooleanOptionalAction)
+    ap.add_argument(
+        "--muon-ple",
+        action="store_true",
+        help="NorMuon por capa en la tabla PLE de V3.1 o V4",
+    )
     ap.set_defaults(profile="base")
     ap.add_argument("--semilla", type=int, default=101)
-    ap.add_argument("--lote", type=int, default=40)
+    ap.add_argument("--lote", type=int)
     ap.add_argument("--micro", type=int)
     ap.add_argument("--hasta", type=int)
     ap.add_argument("--num-experts", type=int)
@@ -779,9 +1220,16 @@ def main(argv=None):
     ap.add_argument("--lr-lexical", type=float)
     ap.add_argument("--warmup", type=float)
     ap.add_argument("--cooldown", type=float)
+    ap.add_argument("--lr-decay", choices=("1-sqrt", "linear"))
+    ap.add_argument("--wd-lexical", type=float)
+    ap.add_argument(
+        "--pilot-v51",
+        action="store_true",
+        help="Diagnóstico independiente de 60M sin examen ni checkpoints",
+    )
     ap.add_argument("--router-taper", dest="taper", action=argparse.BooleanOptionalAction)
     ap.add_argument("--wd-muon", type=float)
-    ap.add_argument("--ns-trunk", type=int, default=5)
+    ap.add_argument("--ns-trunk", type=int)
     ap.add_argument("--ns-experts", type=int)
     ap.add_argument("--strength", type=float, default=0.25)
     ap.add_argument("--beta2", type=float)
@@ -793,16 +1241,50 @@ def main(argv=None):
     ap.add_argument("--salida", type=Path)
     ap.add_argument("--refine", type=int, choices=(0, 1), default=0)
     ap.add_argument("--max-ratio", type=float, default=0.0)
-    ap.add_argument("--resume-every", type=int, default=1250)
+    ap.add_argument("--resume-every", type=int)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
     if args.router_sign and args.profile != "v4":
         raise ValueError("--router-sign requiere --v4")
-    args.recipe = args.recipe or ("balanced_decay" if args.profile in ("v2", "v3", "v31", "v4", "v41") else "tuned")
-    if args.profile in ("v3", "v31", "v4", "v41"):
+    use_v7 = args.profile in ("v5", "v51")
+    if args.profile != "v51" and (
+        args.lr_decay is not None
+        or args.wd_lexical is not None
+        or args.pilot_v51
+        or args.no_swa
+        or args.no_rosa
+        or args.no_value_embeds
+        or args.no_relu2
+        or args.lang_ramp is not None
+    ):
+        raise ValueError("--lr-decay, --wd-lexical, --pilot-v51 y los controles V5.1 requieren --v51")
+    if args.lote is None:
+        args.lote = 60 if use_v7 else 40
+    if args.ns_trunk is None:
+        args.ns_trunk = 4 if args.profile == "v51" else 5
+    if args.resume_every is None:
+        # En V5.1 resume.pt solo se guarda junto a cada checkpoint/corte para evitar escrituras excesivas en Drive.
+        args.resume_every = 0 if args.profile == "v51" else 1250
+    lang_ramp = (True if args.lang_ramp is None else args.lang_ramp) if args.profile == "v51" else False
+    args.recipe = args.recipe or (
+        "balanced_decay" if args.profile in ("v2", "v3", "v31", "v4", "v41") or use_v7 else "tuned"
+    )
+    if args.profile in ("v3", "v31", "v4", "v41") or use_v7:
         if args.recipe != "balanced_decay":
             raise ValueError("V3 parte de balanced_decay")
         overrides = BALANCED | {"aux": 0.005}
+        if use_v7:
+            if args.sin_compilar:
+                raise ValueError("V5 necesita FlexAttention compilada para respetar el presupuesto")
+            overrides.update(
+                lr_muon=0.012,
+                lr_experts=0.015,
+                wd_muon=0.03,
+                cooldown=0.40,
+                taper=False,
+            )
+            if args.profile == "v51":
+                overrides.update(cooldown=0.30, lr_decay="1-sqrt", wd_lexical=0.02, aux=0.002)
     elif args.profile == "v2":
         if args.recipe not in V2_TRIALS:
             raise ValueError("Receta incompatible con --v2")
@@ -820,6 +1302,8 @@ def main(argv=None):
         "lr_router",
         "lr_ple",
         "lr_lexical",
+        "lr_decay",
+        "wd_lexical",
         "wd_muon",
         "warmup",
         "cooldown",
@@ -840,11 +1324,25 @@ def main(argv=None):
             "v31": V3 | {"v31": True},
             "v4": V4,
             "v41": V4 | {"v41": True},
+            "v5": V5,
+            "v51": V51,
         }[args.profile],
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,
         "aux_loss_coef": overrides.pop("aux", 0.01),
     }
+    if args.no_depth_readout:
+        if args.profile != "v51":
+            raise ValueError("--no-depth-readout requiere --v51")
+        model_cfg["depth_readout"] = False
+    if args.no_swa:
+        model_cfg["swa_window"] = 0
+    if args.no_rosa:
+        model_cfg["rosa"] = False
+    if args.no_value_embeds:
+        model_cfg["value_embeds"] = False
+    if args.no_relu2:
+        model_cfg["relu2_experts"] = False
     if args.router_sign:
         model_cfg["integral_router"] = False
     for key in ("num_experts", "expert_size", "num_key_value_heads", "top_k"):
@@ -863,15 +1361,26 @@ def main(argv=None):
         if args.profile not in ("v31", "v4") or args.adam_only:
             raise ValueError("--muon-ple requiere --v31 o --v4 sin --adam-only")
         opt_cfg["muon_ple"] = True
-    variant = "adamw" if args.adam_only else "v6" if args.profile == "v41" else "v5"
+    variant = "adamw" if args.adam_only else "v7" if use_v7 else "v6" if args.profile == "v41" else "v5"
     if args.profile != "base":
         variant += "-" + args.profile + ("-muon-ple" if args.muon_ple else "")
     if args.router_sign:
         variant += "-sign"
+    if args.no_depth_readout:
+        variant += "-last"
+    if args.profile == "v51":
+        variant += (
+            f"-e{model_cfg['num_experts']}-lr{overrides['lr_experts']}-b{args.lote}"
+            f"-{overrides['lr_decay']}-{overrides['cooldown']}-wd{overrides['wd_lexical']}"
+        )
+        if not lang_ramp:
+            variant += "-flatlang"
+    if args.pilot_v51:
+        variant += "-pilot"
     return train(
         args.salida or ROOT / f"resultados/qwen-mini-{variant}-{args.recipe}/s{args.semilla}",
         seed=args.semilla,
-        profile=args.profile,
+        profile="v51_pilot" if args.pilot_v51 else args.profile,
         batch_size=args.lote,
         micro=args.micro,
         stop=args.hasta,
@@ -882,6 +1391,7 @@ def main(argv=None):
         plan_only=args.plan,
         resume_every=args.resume_every,
         tmp_dir=args.tmp_dir,
+        lang_ramp=lang_ramp,
     )
 
 

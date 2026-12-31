@@ -1,6 +1,14 @@
-# Qwen Mini MoE v3 para Minigolfo · 720 M de tokens
+# Qwen Mini MoE para Minigolfo
 
-## V4.1 · receta recomendada de 680 M de tokens
+## V5.1 · candidato experimental para la próxima ejecución
+
+El [cuaderno portátil de V5.1](../colab_qwen_mini_moe_v51.ipynb) usa atención híbrida SWA-256, 80 expertos ReLU² (`top-5`), memoria ROSA, Value Embeddings, Polar Express y guardado de `resume.pt` solo en cortes. Reserva unos 25 GB libres en Drive y ejecuta todas las celdas en una A100. La [ficha de V5.1](V51.md) explica el diseño, las comprobaciones y cómo interpretar las proyecciones de BPB. V5 queda disponible como control.
+
+## V5 experimental · 750 M de tokens
+
+El [cuaderno portátil de V5](../colab_qwen_mini_moe_v5.ipynb) incluye el código y las pruebas. En Colab selecciona una A100, ejecuta todas las celdas y autoriza Drive. Reserva unos 30 GB libres para el estado, las copias temporales y los cinco checkpoints. El [diseño de V5](V5.md) explica las diferencias con V4.1, el presupuesto y cómo reanudar. El cuaderno antiguo con `qwen_moe_v5` en el nombre usa otra arquitectura y NorMuon V5.
+
+## V4.1 · referencia de 680 M de tokens
 
 Ejecuta `python qwen_moe/train.py --v41 --plan` para inspeccionar el plan. El cuaderno de V4.1 usa una carpeta de Drive nueva y no reanuda estados de V4. El lote global sigue siendo 40, con 17.000 pasos y 180.000 repeticiones tras las primeras 500.000 filas. Estimación para una GPU de 254,132 PFLOP por operaciones y 295,780 PFLOP por 6ND activo.
 

@@ -1,18 +1,43 @@
 """NorMuon V5 vectorizado para tronco y expertos MoE, con AdamW auxiliar."""
 
 import math
+from functools import cache
 
 import torch
 import torch.distributed as dist
 
 
-def wsd(i, steps, warmup=0.02, cooldown=0.20):
-    """Paso de base cero. Subida lineal, meseta y caída 1-sqrt al 3 %."""
+def _cautious_update(p, delta, wd_lr, gain):
+    decay = torch.where(p * delta > 0, p * wd_lr, 0.0)
+    p.sub_(delta * gain + decay)
+
+
+@cache
+def _compiled_cautious_update():
+    return torch.compile(_cautious_update, dynamic=True)
+
+
+def _touch_lexical_wd(param, grad, factor):
+    touched = grad.ne(0).any(dim=-1, keepdim=True)
+    param.mul_(torch.where(touched, 1.0 - factor, 1.0))
+
+
+@cache
+def _compiled_touch_lexical_wd():
+    return torch.compile(_touch_lexical_wd, dynamic=True)
+
+
+def wsd(i, steps, warmup=0.02, cooldown=0.20, floor=0.03, curve="1-sqrt"):
+    """Paso de base cero. Subida lineal, meseta y caída hasta el mismo mínimo."""
     if not 0 <= i < steps or not 0 < warmup < 1 or not 0 < cooldown <= 1 - warmup:
         raise ValueError("Paso o fracciones WSD fuera del plan")
     progress = (i + 1) / steps
-    decay = (progress - (1 - cooldown)) / cooldown
-    return min(1.0, progress / warmup, 1.0 - 0.97 * math.sqrt(max(0.0, decay)))
+    if curve not in ("1-sqrt", "linear"):
+        raise ValueError("Curva WSD desconocida")
+    decay = max(0.0, (progress - (1 - cooldown)) / cooldown)
+    if curve == "1-sqrt":
+        decay = math.sqrt(decay)
+    return min(1.0, progress / warmup, 1.0 - (1 - floor) * decay)
 
 
 def router_rate(step, steps, gamma, taper, cooldown):
@@ -22,11 +47,39 @@ def router_rate(step, steps, gamma, taper, cooldown):
     return gamma * min(1.0, (steps - step) / (steps * cooldown))
 
 
-def orthogonalize(update, steps, refine=False, *, reuse=False):
-    """Newton–Schulz quíntico en lote. Calcula el Gram de menor tamaño."""
+POLAR_EXPRESS = {
+    2: (
+        (6.68573, -17.812516, 12.620552),
+        (2.549401, -1.890105, 0.44558),
+    ),
+    3: (
+        (7.634642, -21.463464, 15.460173),
+        (3.19291, -2.350837, 0.479372),
+        (2.234477, -1.615304, 0.416628),
+    ),
+    4: (
+        (8.013242, -22.925795, 16.599446),
+        (3.60712, -2.648745, 0.511957),
+        (2.6536, -1.939187, 0.435022),
+        (1.969136, -1.357342, 0.390671),
+    ),
+    5: (
+        (8.013242, -22.925795, 16.599446),
+        (3.60712, -2.648745, 0.511957),
+        (2.6536, -1.939187, 0.435022),
+        (1.949639, -1.317422, 0.37171),
+        (1.877944, -1.255671, 0.377726),
+    ),
+}
+
+
+def orthogonalize(update, steps, refine=False, *, reuse=False, polar=False):
+    """Newton–Schulz quíntico en lote (o Polar Express por paso). Calcula el Gram de menor tamaño."""
     tall = update.size(-2) > update.size(-1)
     x = update.mT if tall else update
-    x = x / x.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-7)
+    use_polar = polar and steps in POLAR_EXPRESS
+    denom = x.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-7)
+    x = x / (denom * 1.01 if use_polar else denom)
     if x.is_cuda and torch.cuda.is_bf16_supported(including_emulation=False):
         x = x.bfloat16()
     if reuse:
@@ -34,8 +87,11 @@ def orthogonalize(update, steps, refine=False, *, reuse=False):
         scratch = torch.empty_like(x)
         gram = x.new_empty(len(x), x.size(-2), x.size(-2))
         poly = torch.empty_like(gram)
+    schedule = POLAR_EXPRESS[steps] if use_polar else None
     for i in range(steps):
-        if refine and i == steps - 1:
+        if schedule is not None:
+            a, b, c = schedule[i]
+        elif refine and i == steps - 1:
             a, b, c = 1.875, -1.25, 0.375
         else:
             a, b, c = 3.4445, -4.775, 2.0315
@@ -56,28 +112,43 @@ def _ns_flops(m, n, steps):
     return 2 * steps * (a**2) * (2 * b + a)
 
 
-def distributed_ns(x, steps, refine, world, *, reuse=False):
+def distributed_ns(x, steps, refine, world, *, reuse=False, polar=False):
     """Reparte matrices completas. El relleno solo se usa para la comunicación."""
     if world == 1:
-        return orthogonalize(x, steps, refine, reuse=reuse)
+        return orthogonalize(x, steps, refine, reuse=reuse, polar=polar)
     size = (len(x) + world - 1) // world
     start = dist.get_rank() * size
     part = x[start : start + size]
     send = x.new_zeros(size, *x.shape[1:])
     if len(part):
-        send[: len(part)] = orthogonalize(part, steps, refine, reuse=reuse)
+        send[: len(part)] = orthogonalize(part, steps, refine, reuse=reuse, polar=polar)
     result = x.new_empty(world * size, *x.shape[1:])
     dist.all_gather_into_tensor(result, send)
     return result[: len(x)]
 
 
-def _normuon_scale(update, grad, var, *, beta2, strength, grad_stats, columns, active, limit, factor=None):
+def _normuon_scale(
+    update,
+    grad,
+    var,
+    *,
+    beta2,
+    strength,
+    grad_stats,
+    columns,
+    active,
+    limit,
+    factor=None,
+):
     """NorMuon V5: normaliza a lo largo del eje corto con suelo relativo 1e-4 y restaura la norma de Frobenius."""
     if columns:
         update, grad, var = update.mT, grad.mT, var.mT
     source = grad if grad_stats else update
     rate = 1.0 - beta2
-    var.lerp_(source.square().mean(dim=-1, keepdim=True), rate if active is None else active * rate)
+    var.lerp_(
+        source.square().mean(dim=-1, keepdim=True),
+        rate if active is None else active * rate,
+    )
     target = torch.linalg.vector_norm(update, dim=(-2, -1), keepdim=True)
     if factor is not None:
         target.mul_(factor)
@@ -88,6 +159,41 @@ def _normuon_scale(update, grad, var, *, beta2, strength, grad_stats, columns, a
         denom = var.maximum(floor).clamp_min_(1e-30).pow_(0.5 * strength)
         update.div_(denom)
     update.mul_(target / torch.linalg.vector_norm(update, dim=(-2, -1), keepdim=True).clamp_min(1e-30))
+
+
+class AdEMAMix(torch.optim.Optimizer):
+    """Pagliardini et al. (2024), algoritmo 1. Solo parámetros densos sin NorMuon."""
+
+    def __init__(self, groups, beta2):
+        super().__init__(groups, {"betas": (0.9, beta2, 0.995), "alpha": 3.0, "ramp": 1500})
+
+    @torch.no_grad()
+    def step(self, i, scale, steps=None):
+        for group in self.param_groups:
+            beta1, beta2, end = group["betas"]
+            ramp = group["ramp"] if steps is None else min(group["ramp"], max(1, int(0.12 * steps)))
+            f = min(1.0, i / ramp)
+            # Interpolar la semivida de la media lenta de los gradientes.
+            beta3 = math.exp(1 / ((1 - f) / math.log(beta1) + f / math.log(end)))
+            lr = group["peak"] * scale
+            ps = group["params"]
+            for p in ps:
+                if not self.state[p]:
+                    self.state[p] = {key: torch.zeros_like(p) for key in ("fast", "slow", "var")}
+            fast, slow, var = ([self.state[p][key] for p in ps] for key in ("fast", "slow", "var"))
+            grads = [p.grad for p in ps]
+            torch._foreach_lerp_(fast, grads, 1 - beta1)
+            torch._foreach_lerp_(slow, grads, 1 - beta3)
+            torch._foreach_mul_(var, beta2)
+            torch._foreach_addcmul_(var, grads, grads, value=1 - beta2)
+            direction = torch._foreach_div(fast, 1 - beta1 ** (i + 1))
+            torch._foreach_add_(direction, slow, alpha=group["alpha"] * f)
+            denom = torch._foreach_sqrt(var)
+            torch._foreach_div_(denom, math.sqrt(1 - beta2 ** (i + 1)))
+            torch._foreach_add_(denom, 1e-8)
+            if group["weight_decay"]:
+                torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
+            torch._foreach_addcdiv_(ps, direction, denom, value=-lr)
 
 
 class NorMuonV5MoE:
@@ -103,6 +209,8 @@ class NorMuonV5MoE:
         lr_router=0.001,
         lr_ple=0.007,
         lr_lexical=0.007,
+        wd_lexical=None,
+        lr_decay="1-sqrt",
         warmup=0.02,
         cooldown=0.20,
         taper=False,
@@ -133,7 +241,8 @@ class NorMuonV5MoE:
         if not all(0 < lr < math.inf for lr in (self.lr_experts, lr_router, lr_ple, lr_lexical)):
             raise ValueError("LR de expertos, router o memoria inválido")
         self.lr_router = lr_router
-        wsd(0, 1, warmup, cooldown)
+        wsd(0, 1, warmup, cooldown, curve=lr_decay)
+        self.lr_decay = lr_decay
         self.lr_ple, self.lr_lexical = lr_ple, lr_lexical
         self.warmup, self.cooldown, self.taper = warmup, cooldown, taper
         self.adam_only = adam_only
@@ -141,6 +250,15 @@ class NorMuonV5MoE:
         self.max_ratio = max_ratio
         c = model.config
         self.v6 = c.v41
+        self.v7 = c.v5
+        self.v51 = c.v51
+        self.polar = c.v51
+        self.wd_lexical = (0.02 if c.v51 else 0.03 if self.v7 else 0.0) if wd_lexical is None else wd_lexical
+        if not 0 <= self.wd_lexical < math.inf or self.wd_lexical * lr_lexical >= 1:
+            raise ValueError("Decaimiento léxico inválido")
+        self.floor = 0.005 if self.v7 else 0.03
+        if self.v7 and (adam_only or muon_ple or max_ratio):
+            raise ValueError("V5 requiere NorMuon V7 sin límite, AdEMAMix y tablas AdamW")
         self.load_ema = model.expert_load_ema if self.v6 else None
         self.expert_cap = (max_ratio or 0.04) if self.v6 else max_ratio
         self.schedules = {"base": (warmup, cooldown)}
@@ -164,20 +282,47 @@ class NorMuonV5MoE:
         self.refine = bool(refine)
         self.seed = int(seed)
         self.muon_step = 0
+        self._lexical_param = None
 
-        self.groups, adam = {}, {}
+        self.groups, adam, dense = {}, {}, {}
         for name, p in model.named_parameters():
-            expert = name.endswith(("moe.w_up", "moe.w_gate", "moe.w_gate_up", "moe.w_down"))
+            shared = name.endswith(("moe.shared_gu", "moe.shared_up", "moe.shared_down"))
+            expert = name.endswith(("moe.w_up", "moe.w_gate", "moe.w_gate_up", "moe.w_down")) or (
+                shared and not self.v51
+            )
             router = name.endswith("moe.router.weight")
             trunk = (
                 name.startswith("layers.")
                 and p.ndim == 2
                 and not router
                 and ".ple_" not in name
-                and not name.endswith(("head_gate.weight", "shared_gate.weight"))
+                and not name.endswith(("head_gate.weight", "shared_gate.weight", "ve_gate.weight"))
             )
-            if name == "ple.weight" and muon_ple:
+            if self.v7 and (
+                name.endswith(
+                    (
+                        "ple_gate.weight",
+                        "ple_proj.weight",
+                        "lexproj.weight",
+                        "mid_gate.weight",
+                        "lexmid.weight",
+                    )
+                )
+                or (
+                    self.v51
+                    and p.ndim == 2
+                    and name.startswith(("lex_gates.", "lex_projs.", "rosa_gates.", "rosa_projs."))
+                )
+            ):
+                trunk = True
+            if self.v7 and name == "pointer.weight":
+                self.groups[("pointer", (p.size(0) // 3, p.size(1)), 3)] = [p]
+            elif name == "ple.weight" and muon_ple:
                 self.groups[("ple", (c.vocab_size, c.ple_dim), c.num_hidden_layers)] = [p]
+            elif shared and self.v51 and not adam_only:
+                # El experto compartido procesa el 100 % de los tokens: usa LR y NS del tronco.
+                e, m, n = p.shape
+                self.groups.setdefault(("shared", (m, n), e), []).append(p)
             elif expert and not adam_only:
                 e, m, n = p.shape
                 self.groups.setdefault(("expert", (m, n), e), []).append(p)
@@ -188,11 +333,28 @@ class NorMuonV5MoE:
                 if name == "tokens.weight":
                     rates = (0.007, 0.1)
                 elif name == "ple.weight":
-                    rates = (lr_ple, 0.0)
+                    rates = (lr_ple, 0.03 if self.v7 else 0.0)
                 elif name == "lexical.weight":
-                    rates = (lr_lexical, 0.0)
+                    # En V5.1 el decaimiento léxico se aplica solo a las filas tocadas en el lote.
+                    self._lexical_param = p
+                    rates = (lr_lexical, 0.0 if self.v51 else self.wd_lexical)
+                elif name in ("value_embeds.weight", "rosa_embed.weight", "rosa_len.weight", "rosa_dist.weight"):
+                    rates = (lr_ple, 0.0)
                 elif router:
                     rates = (lr_router, 0.01)
+                elif self.v7:
+                    if name == "head.weight":
+                        rates = (0.0025 if self.v51 else 0.0035, 0.02)
+                    elif (
+                        name in ("depth_gate", "x0_lambdas")
+                        or (self.v51 and name.endswith("canon_taps"))
+                        or (name.endswith(".weight") and p.ndim == 2)
+                    ):
+                        rates = (0.002, 0.0)
+                    else:
+                        rates = (0.008, 0.0)
+                    dense.setdefault(rates, []).append(p)
+                    continue
                 elif c.v31 and (name.endswith("gate.weight") or name.startswith("confidence.")):
                     rates = (0.0014, 0.0)
                 elif p.ndim >= 2:
@@ -209,6 +371,14 @@ class NorMuonV5MoE:
                         schedule = "head"
                 adam.setdefault((*rates, schedule), []).append(p)
 
+        self.mix = (
+            AdEMAMix(
+                [{"params": g, "peak": lr, "weight_decay": wd} for (lr, wd), g in dense.items()],
+                0.96 ** (batch / 100),
+            )
+            if self.v7
+            else None
+        )
         self.adam = torch.optim.AdamW(
             [{"params": g, "peak": lr, "weight_decay": wd, "schedule": key} for (lr, wd, key), g in adam.items()],
             betas=(0.9, 0.96 ** (batch / 100)),
@@ -230,12 +400,14 @@ class NorMuonV5MoE:
             steps = self.ns_experts if kind == "expert" else self.ns_trunk
             if kind == "q_proj":
                 n_groups = self.heads // self.qk_group
-                group_rows = self.qk_group * (n // self.heads)
+                group_rows = self.qk_group * (m // self.heads)
                 ns += count * n_groups * _ns_flops(group_rows, n, steps)
             else:
                 ns += count * _ns_flops(m, n, steps)
             # NS se reparte. Cada réplica calcula momento, máscaras, varianza, normas y paso.
             scalar += (8 + 6 * steps + 64 * self.world) * count * m * n
+            if self.v7:
+                scalar += 5 * count * m * n * self.world
             if self.v6 and kind == "expert":
                 scalar += (4 * m * n + 32) * count * self.world
         return ns, scalar
@@ -246,6 +418,7 @@ class NorMuonV5MoE:
     def state_dict(self):
         return {
             "adam": self.adam.state_dict(),
+            **({"mix": self.mix.state_dict()} if self.v7 else {}),
             "buffers": self.buffers,
             "variances": self.variances,
             "muon_step": self.muon_step,
@@ -253,19 +426,30 @@ class NorMuonV5MoE:
 
     def load_state_dict(self, state):
         self.adam.load_state_dict(state["adam"])
+        if self.v7:
+            self.mix.load_state_dict(state["mix"])
         for dst, src in zip(self.buffers, state["buffers"], strict=True):
             dst.copy_(src)
         for dst, src in zip(self.variances, state["variances"], strict=True):
             dst.copy_(src)
         self.muon_step = int(state["muon_step"])
 
+    def lr_scale(self, i, steps, schedule="base"):
+        return wsd(i, steps, *self.schedules[schedule], self.floor, self.lr_decay)
+
     @torch.no_grad()
     def step(self, i, steps):
-        scale = wsd(i, steps, self.warmup, self.cooldown)
-        scales = {key: wsd(i, steps, *fractions) for key, fractions in self.schedules.items()}
+        scales = {key: self.lr_scale(i, steps, key) for key in self.schedules}
+        scale = scales["base"]
+        if self.v51 and self.wd_lexical > 0 and self._lexical_param is not None and self._lexical_param.grad is not None:
+            # Decaimiento solo en filas con gradiente no nulo: evita memorizar repeticiones sin borrar n-gramas raros.
+            fn = _compiled_touch_lexical_wd() if self._lexical_param.is_cuda else _touch_lexical_wd
+            fn(self._lexical_param, self._lexical_param.grad, self.lr_lexical * scale * self.wd_lexical)
         for group in self.adam.param_groups:
             group["lr"] = group["peak"] * scales[group.get("schedule", "base")]
         self.adam.step()
+        if self.v7:
+            self.mix.step(i, scale, steps if self.v51 else None)
 
         if self.adam_only:
             return 0.0014 * scale
@@ -279,7 +463,9 @@ class NorMuonV5MoE:
             count = len(ps)
             if kind == "ple":
                 grad = ps[0].grad.view(m, e, n).transpose(0, 1)
-            elif kind == "expert":
+            elif kind == "pointer":
+                grad = ps[0].grad.view(e, m, n)
+            elif kind in ("expert", "shared"):
                 grad = torch.cat([p.grad for p in ps], dim=0)
             else:
                 grad = torch.stack([p.grad for p in ps], dim=0)
@@ -299,20 +485,24 @@ class NorMuonV5MoE:
                 unseen = ~grad.ne(0).any(dim=-1, keepdim=True)
                 direction.masked_fill_(unseen, 0)
 
-            # 2. Ortogonalización en lote (Q agrupado por cabezas aleatorias, tronco ns=5, expertos ns=3)
+            # 2. Ortogonalización en lote (Q agrupado por cabezas aleatorias, Polar Express en V5.1)
             ns = self.ns_experts if kind == "expert" else self.ns_trunk
             if kind == "q_proj":
-                hd = n // self.heads
+                hd = m // self.heads
                 n_groups = self.heads // self.qk_group
                 orders = torch.stack([torch.randperm(self.heads, generator=rng) for _ in range(count)])
                 orders = orders.to(grad.device, non_blocking=True)
                 q = direction.view(count, self.heads, hd, n)
                 idx = orders[:, :, None, None].expand(count, self.heads, hd, n)
                 groups = q.gather(1, idx).reshape(count * n_groups, self.qk_group * hd, n)
-                orth = distributed_ns(groups, ns, self.refine, self.world, reuse=self.v6).view(count, self.heads, hd, n)
+                orth = distributed_ns(
+                    groups, ns, self.refine, self.world, reuse=self.v6 or self.v7, polar=self.polar
+                ).view(count, self.heads, hd, n)
                 update = torch.empty_like(q).scatter_(1, idx, orth).view(count, m, n)
             else:
-                update = distributed_ns(direction, ns, self.refine, self.world, reuse=self.v6)
+                update = distributed_ns(
+                    direction, ns, self.refine, self.world, reuse=self.v6 or self.v7, polar=self.polar
+                )
 
             # 3. Normalización NorMuon V5 (strength=0.25, suelo relativo 1e-4, conserva norma)
             columns = (kind != "q_proj") and (m > n)
@@ -352,8 +542,15 @@ class NorMuonV5MoE:
                 factor=factor,
             )
 
-            # 4. Escala de Cauce y decaimiento desacoplado.
-            if kind == "ple":
+            # 4. En V7 aplicar decaimiento solo si coincide con la dirección de descenso.
+            if self.v7:
+                if active is not None:
+                    update.masked_fill_(~active, 0)
+                wd_lr = self.wd_muon * lr
+                upd_fn = _compiled_cautious_update() if ps[0].is_cuda else _cautious_update
+                for p, delta in zip(ps, update.split(e), strict=True):
+                    upd_fn(p, delta.view_as(p), wd_lr, gain)
+            elif kind == "ple":
                 update.masked_fill_(unseen, 0)
                 ps[0].view(m, e, n).add_(update.transpose(0, 1), alpha=-gain)
             elif kind == "expert":
