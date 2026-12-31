@@ -35,6 +35,9 @@ class QwenMiniConfig(PretrainedConfig):
                     "v41": False,
                     "v5": False,
                     "v51": False,
+                    "v52": False,
+                    "prefix_bits": 0,
+                    "blend_075": 0.0,
                     "depth_readout": False,
                     "swa_window": 0,
                     "relu2_experts": False,
@@ -81,6 +84,12 @@ class QwenMiniConfig(PretrainedConfig):
                 raise ValueError(f"{name} debe ser un entero positivo")
         if type(self.swa_window) is not int or self.swa_window < 0:
             raise ValueError("swa_window debe ser un entero no negativo")
+        if self.v52 and not self.v51:
+            raise ValueError("V5.2 requiere la base V5.1")
+        if self.prefix_bits and (not self.v51 or type(self.prefix_bits) is not int or not 19 <= self.prefix_bits <= 23):
+            raise ValueError("La memoria de prefijos requiere V5.1 y 19..23 bits")
+        if not 0 <= self.blend_075 <= 1 or (self.blend_075 and not self.v51):
+            raise ValueError("Mezcla de cortes inválida")
         if self.depth_readout and (not self.v51 or self.num_hidden_layers < 4):
             raise ValueError("La lectura por profundidad requiere V5.1 con al menos cuatro capas")
         if (self.swa_window or self.relu2_experts or self.rosa or self.value_embeds or self.x0_residual) and not self.v51:
@@ -735,6 +744,86 @@ def chunked_ce(logits, targets):
     return tuple(torch.cat(values).view_as(targets) for values in zip(*chunks, strict=True))
 
 
+class PrefixMemory(nn.Module):
+    """Sucesores de contextos exactos de 2 y 4 tokens de lotes ya cerrados.
+
+    Dos particiones por paridad de fila. Entrenando se lee solo la contraria,
+    incluso en la segunda vuelta. No se escribe desde forward ni en evaluación.
+    """
+
+    def __init__(self, bits, width, eos):
+        super().__init__()
+        self.bits, self.eos = bits, eos
+        self.register_buffer("slots", torch.zeros(4 << bits, dtype=torch.long))
+        self.context = nn.Linear(width, 2, bias=False)
+        self.score = nn.Sequential(nn.Linear(6, 32, False), nn.SiLU(), nn.Linear(32, 1, False))
+
+    def addresses(self, ids):
+        # Código inyectivo de 56 bits. El índice y la etiqueta juntos recuperan
+        # todo el código. Una colisión de índice solo puede causar un fallo.
+        ids = ids.long()
+        prev = F.pad(ids, (3, 0)).unfold(1, 4, 1)
+        a, b, c, d = prev.unbind(-1)
+        pair = (c << 14) | d
+        keys = torch.stack((pair, (a << 42) | (b << 28) | pair), -1)
+        keys = ((keys ^ (keys >> 27)) * 15485863) & ((1 << 56) - 1)
+        keys = keys ^ (keys >> 25)
+        pos = torch.arange(ids.size(1), device=ids.device)
+        ok = (c != self.eos) & (d != self.eos) & (pos >= 1)
+        valid = torch.stack((ok, ok & (a != self.eos) & (b != self.eos) & (pos >= 3)), -1)
+        index = (keys & ((1 << self.bits) - 1)) + (torch.arange(2, device=ids.device) << self.bits)
+        return index, keys >> self.bits, valid
+
+    @torch.no_grad()
+    def observe(self, rows, start):
+        """Última observación válida por celda y lote global, en orden de corpus."""
+        if not self.training:
+            raise RuntimeError("Memoria congelada durante la evaluación")
+        index, tag, valid = self.addresses(rows[:, :-1])
+        parity = (torch.arange(len(rows), device=rows.device) + start) % 2
+        index = index + (parity[:, None, None] << (self.bits + 1))
+        target = rows[:, 1:, None].long().expand_as(index)
+        # Orden estable y una escritura por dirección también en CUDA.
+        idx, order = index.masked_fill(~valid, -1).flatten().sort(stable=True)
+        last = (idx >= 0) & (idx != F.pad(idx[1:], (0, 1), value=-1))
+        idx, order = idx[last], order[last]
+        tag, target = tag.flatten()[order], target.flatten()[order]
+        old = self.slots[idx]
+        hit = (old >> 26) == tag
+        # Voto mayoritario cancelable y nº de lotes, ambos saturados a 63.
+        votes = ((old >> 14) & 63) * hit
+        seen = ((old >> 20) & 63) * hit
+        candidate = torch.where(votes == 0, target, old & 16383)
+        votes = torch.where(candidate == target, votes + 1, votes - 1).clamp_max(63)
+        self.slots[idx] = (tag << 26) | ((seen + 1).clamp_max(63) << 20) | (votes << 14) | candidate
+
+    def lookup(self, ids, parity=None):
+        idx, tag, valid = self.addresses(ids)
+        if parity is None:
+            banks = torch.arange(2, device=ids.device)
+        else:
+            banks = (1 - parity.long()).view(-1, 1, 1, 1)
+        stored = self.slots[idx.unsqueeze(-1) + (banks << (self.bits + 1))]
+        votes = ((stored >> 14) & 63).float()
+        seen = ((stored >> 20) & 63).float()
+        hit = valid.unsqueeze(-1) & ((stored >> 26) == tag.unsqueeze(-1)) & (votes > 0)
+        return stored & 16383, votes, seen, hit
+
+    def forward(self, logits, hidden, ids, parity):
+        candidate, votes, seen, hit = self.lookup(ids, parity)
+        indices = candidate.flatten(-2)
+        base = logits.detach().gather(-1, indices).float().view_as(votes)
+        context = self.context(hidden).float().unsqueeze(-1).expand_as(votes)
+        features = torch.stack((
+            torch.ones_like(base), seen.log1p(), votes.log1p(),
+            votes / seen.clamp_min(1), base * 0.1, context,
+        ), -1)
+        # Una corrección acotada por orden. La media de los dos bancos evita
+        # duplicar el refuerzo si ambos predicen el mismo sucesor en evaluación.
+        delta = 4 * self.score(features).squeeze(-1).float().tanh() * hit / hit.size(-1)
+        return logits.scatter_add_(-1, indices, delta.flatten(-2).to(logits.dtype))
+
+
 class QwenMiniLM(PreTrainedModel):
     config_class = QwenMiniConfig
     _supports_sdpa = True
@@ -817,7 +906,11 @@ class QwenMiniLM(PreTrainedModel):
         self.pointer_temp = nn.Parameter(torch.full((c.pointer_heads, 1, 1), 1.65))
         self.pointer_mix = nn.Linear(d, c.pointer_heads, False)
         self.gate = nn.Linear(d, 1, False)
+        if c.prefix_bits:
+            self.prefix = PrefixMemory(c.prefix_bits, d, c.eos_token_id)
         self.post_init()
+        if c.prefix_bits:
+            nn.init.zeros_(self.prefix.score[-1].weight)
         res_std = 0.02 / (2 * c.num_hidden_layers) ** 0.5
         for layer in self.layers:
             nn.init.normal_(layer.proj.weight, std=res_std)
@@ -943,7 +1036,7 @@ class QwenMiniLM(PreTrainedModel):
             "asignaciones_por_capa": counts.int().tolist(),
         }
 
-    def distributions(self, ids, aux_losses=None, row_weights=None):
+    def distributions(self, ids, aux_losses=None, row_weights=None, row_parity=None):
         b, t = ids.shape
         c = self.config
         if not 1 <= t <= c.max_position_embeddings:
@@ -1131,7 +1224,12 @@ class QwenMiniLM(PreTrainedModel):
             gate = gate + delta
         elif c.v3:
             copy = suffix_copy(ids, allowed.squeeze(1), copy, self.suffix_gate(x), c.eos_token_id)
-        return self.head(vocab_x), copy, gate
+        logits = self.head(vocab_x)
+        if c.prefix_bits:
+            if self.training and row_parity is None:
+                raise ValueError("Falta la paridad de las filas para la memoria de entrenamiento")
+            logits = self.prefix(logits, vocab_x, ids, row_parity)
+        return logits, copy, gate
 
     def objective(
         self,
@@ -1143,9 +1241,10 @@ class QwenMiniLM(PreTrainedModel):
         return_z=False,
         return_rows=False,
         loss_weights=None,
+        row_parity=None,
     ):
         aux_losses = [] if return_aux and self.training else None
-        logits, copy, gate = self.distributions(ids, aux_losses, row_weights)
+        logits, copy, gate = self.distributions(ids, aux_losses, row_weights, row_parity)
         if self.config.v51 and return_z:
             ce, z = chunked_ce(logits, y)
         else:
@@ -1182,6 +1281,7 @@ class QwenMiniLM(PreTrainedModel):
         return_z=False,
         return_rows=False,
         loss_weights=None,
+        row_parity=None,
         **kwargs,
     ):
         if targets is not None:
@@ -1194,6 +1294,7 @@ class QwenMiniLM(PreTrainedModel):
                 return_z,
                 return_rows,
                 loss_weights,
+                row_parity,
             )
         if attention_mask is not None and not attention_mask[:, 0].all():
             raise ValueError("Se requiere relleno a la derecha")

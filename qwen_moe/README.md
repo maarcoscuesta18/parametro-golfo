@@ -1,6 +1,10 @@
 # Qwen Mini MoE para Minigolfo
 
-## V5.1 · candidato experimental para la próxima ejecución
+## V5.2 · candidato experimental sin BPB medido
+
+El [cuaderno de V5.2](../colab_qwen_mini_moe_v52.ipynb) compara dos pilotos en filas de entrenamiento por defecto. El modo `full` entrena desde cero y evalúa los cinco cortes. La [ficha de V5.2](V52.md) documenta la memoria de prefijos, la mezcla final, el coste y los controles.
+
+## V5.1 · control experimental
 
 El [cuaderno portátil de V5.1](../colab_qwen_mini_moe_v51.ipynb) usa atención híbrida SWA-256, 80 expertos ReLU² (`top-5`), memoria ROSA, Value Embeddings, Polar Express y guardado de `resume.pt` solo en cortes. Reserva unos 25 GB libres en Drive y ejecuta todas las celdas en una A100. La [ficha de V5.1](V51.md) explica el diseño, las comprobaciones y cómo interpretar las proyecciones de BPB. V5 queda disponible como control.
 

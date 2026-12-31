@@ -109,6 +109,16 @@ V51 = {
     "shared_size": 256,
     "buckets": 262144,
 }
+V52 = {
+    **V51,
+    "v52": True,
+    "swa_window": 128,
+    "num_experts": 128,
+    "expert_size": 192,
+    "prefix_bits": 23,
+    "blend_075": 0.20,
+}
+
 # Coeficientes proporcionales a cuota del examen / cuota del corpus (multiplicados por 7).
 ROUTER_WEIGHTS = {"es": 4, "ca": 14, "gl": 14, "eu": 14}
 LANG_IDS = {lang: i for i, lang in enumerate(ROUTER_WEIGHTS)}
@@ -441,6 +451,13 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
             parts["value_embeds"] = 32 * layers * c.num_key_value_heads * c.head_dim * tokens
         if c.x0_residual:
             parts["x0_residual"] = 16 * layers * d * tokens
+    if c.prefix_bits:
+        # Reserva por token para índices, ordenación, votos, MLP (hasta cuatro
+        # candidatos por token) y scatter de logits. Pesos ya incluidos en 6ND.
+        parts["memoria_prefijos"] = (32768 + 8 * c.vocab_size) * tokens * opt.world
+        diagnostics["bytes_memoria_prefijos"] = model.prefix.slots.numel() * 8
+    if c.blend_075 and profile != "v51_pilot":
+        parts["interpolacion_final"] = 3 * n_total
     flops_6nd_activos = 6 * n_active * tokens
     flops_total = sum(parts.values())
     if max(flops_6nd_activos, flops_total, diagnostics.get("flops_6nd_con_tokens", 0)) > 3 * 10**17:
@@ -690,9 +707,28 @@ def save_resume(out, state, tmp_dir=None):
     tmp.replace(out / "resume.pt")
 
 
+def export_weights(out, name, net, ema):
+    """Mezcla solo parámetros. Mantiene los búferes del último corte y la EMA intacta."""
+    alpha = net.config.blend_075
+    if name != "ck_100" or not alpha:
+        return ema
+    from safetensors import safe_open
+
+    result = dict(ema)
+    # Leer una matriz cada vez en CPU. No duplicar el modelo en la GPU.
+    with safe_open(out / "ck_075" / "model.safetensors", framework="pt", device="cpu") as old:
+        for key, _ in net.named_parameters():
+            current = ema[key].cpu()
+            previous = old.get_tensor(key)
+            if previous.shape != current.shape or previous.dtype != current.dtype:
+                raise ValueError(f"ck_075 incompatible: {key}")
+            result[key] = torch.lerp(current, previous, alpha)
+    return result
+
+
 def export(out, name, net, tok, ema):
     tmp = out / (name + ".tmp")
-    net.save_pretrained(tmp, state_dict=ema)
+    net.save_pretrained(tmp, state_dict=export_weights(out, name, net, ema))
     tok.save_pretrained(tmp)
     tmp.rename(out / name)
     print("checkpoint", name, flush=True)
@@ -791,6 +827,9 @@ def backward_step(
     for j, chunk in enumerate(chunks):
         xy = chunk.to(device, dtype=torch.long, non_blocking=True)
         kwargs = {}
+        if model.config.prefix_bits:
+            offsets = start_row + rank + world * (j * micro + torch.arange(len(chunk), device=device))
+            kwargs["row_parity"] = offsets % 2
         if with_lang:
             kwargs["weight_mean"] = weight_mean
             kwargs["row_weights"] = xy[:, -1].float()
@@ -825,6 +864,14 @@ def backward_step(
             (total * scale * world).backward()
         losses.add_(torch.stack([term.detach() for term in terms]), alpha=scale)
     return losses
+
+
+def update_prefix(net, batch, start_row, device):
+    # Cada réplica recibe el mismo lote completo. En el paso que cruza
+    # la frontera solo se incorporan las filas distintas restantes.
+    if start_row < SHARD_ROWS:
+        fresh = batch[: SHARD_ROWS - start_row, : T + 1]
+        net.prefix.observe(fresh.to(device, dtype=torch.long), start_row)
 
 
 def sync_router(net, world, gamma, log):
@@ -882,6 +929,12 @@ def train(
             gamma=gamma,
             profile=profile,
             lang_ramp=lang_ramp,
+        )
+    if config.v52:
+        cfg.update(
+            arquitectura="qwen-mini-moe-v52" + ("_pilot" if profile == "v51_pilot" else ""),
+            prefijos_bits=config.prefix_bits,
+            mezcla_ck075=config.blend_075 if profile != "v51_pilot" else 0.0,
         )
     if plan_only:
         cfg.update(salida=str(out), hasta=stop, resume_every=resume_every)
@@ -948,7 +1001,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         opt.load_state_dict(saved["opt"])
         start, elapsed, pending = saved["step"], saved["elapsed"], saved["export"]
         if main_rank:
-            ema = {k: v.to(device) for k, v in saved["ema"].items()}
+            ema = {k: v.to(device) for k, v in saved["ema"].items() if k != "prefix.slots"}
         del saved
     if start > stop:
         raise ValueError("--hasta es anterior al paso guardado")
@@ -965,7 +1018,10 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         floating = [k for k, v in state.items() if v.is_floating_point()]
         params = [state[k] for k in floating]
         if ema is None:
-            ema = {k: v.clone() for k, v in net.state_dict().items()}
+            ema = {k: v.clone() for k, v in state.items() if k != "prefix.slots"}
+        if config.prefix_bits:
+            # Los enteros son la memoria actual, nunca una media o una copia obsoleta.
+            ema["prefix.slots"] = state["prefix.slots"]
         averages = [ema[k] for k in floating]
         if pending and not (out / pending).exists():
             export(out, pending, net, tok, ema)
@@ -990,9 +1046,10 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             net.zero_grad(set_to_none=True)
             z_coef = v5_schedule(net, i, steps, batch_size, aux_cooldown) if config.v5 else None
             lang_w = v51_lang_weights(i, steps, ramp=cfg.get("rampa_idioma", False)) if config.v51 else None
+            batch = next(data)
             losses = backward_step(
                 forward,
-                next(data),
+                batch,
                 cfg["micro"],
                 rank,
                 world,
@@ -1007,6 +1064,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             )
             grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True)
             lr = opt.step(i, steps)
+            if config.prefix_bits:
+                update_prefix(net, batch, i * batch_size, device)
             gamma = router_rate(step, steps, cfg["router_gamma"], opt.taper, aux_cooldown)
             stats = sync_router(net, world, gamma, logging and main_rank)
             window.add_(losses[0])
@@ -1185,6 +1244,15 @@ def main(argv=None):
         const="v51",
         help="18 capas, SWA-256 híbrida, ROSA, VE, ReLU² top-5/80 y Polar Express",
     )
+    profiles.add_argument(
+        "--v52",
+        dest="profile",
+        action="store_const",
+        const="v52",
+        help="SWA-128, 128 expertos, Polar Express 5/5, memoria de prefijos y mezcla final",
+    )
+    ap.add_argument("--no-prefix-memory", action="store_true", help="Control V5.2 sin memoria externa")
+    ap.add_argument("--no-blend", action="store_true", help="Control V5.2 sin interpolación final")
     ap.add_argument("--router-sign", action="store_true", help="Control V4 con el sesgo de V3.1")
     ap.add_argument(
         "--no-depth-readout",
@@ -1244,6 +1312,16 @@ def main(argv=None):
     ap.add_argument("--resume-every", type=int)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
+    v52 = args.profile == "v52"
+    if v52:
+        # Comparte la receta, cortes y controles de V5.1.
+        args.profile = "v51"
+        if args.ns_experts is None:
+            args.ns_experts = 5
+        if args.ns_trunk is None:
+            args.ns_trunk = 5
+    elif args.no_prefix_memory or args.no_blend:
+        raise ValueError("--no-prefix-memory y --no-blend requieren --v52")
     if args.router_sign and args.profile != "v4":
         raise ValueError("--router-sign requiere --v4")
     use_v7 = args.profile in ("v5", "v51")
@@ -1325,12 +1403,17 @@ def main(argv=None):
             "v4": V4,
             "v41": V4 | {"v41": True},
             "v5": V5,
-            "v51": V51,
+            "v51": V52 if v52 else V51,
         }[args.profile],
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,
         "aux_loss_coef": overrides.pop("aux", 0.01),
     }
+    if v52:
+        if args.no_prefix_memory:
+            model_cfg["prefix_bits"] = 0
+        if args.no_blend or args.pilot_v51:
+            model_cfg["blend_075"] = 0.0
     if args.no_depth_readout:
         if args.profile != "v51":
             raise ValueError("--no-depth-readout requiere --v51")
@@ -1362,7 +1445,13 @@ def main(argv=None):
             raise ValueError("--muon-ple requiere --v31 o --v4 sin --adam-only")
         opt_cfg["muon_ple"] = True
     variant = "adamw" if args.adam_only else "v7" if use_v7 else "v6" if args.profile == "v41" else "v5"
-    if args.profile != "base":
+    if v52:
+        variant += "-v52"
+        if args.no_prefix_memory:
+            variant += "-noprefix"
+        if args.no_blend:
+            variant += "-noblend"
+    elif args.profile != "base":
         variant += "-" + args.profile + ("-muon-ple" if args.muon_ple else "")
     if args.router_sign:
         variant += "-sign"
