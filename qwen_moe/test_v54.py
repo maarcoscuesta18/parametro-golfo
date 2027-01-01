@@ -1,19 +1,114 @@
 """V5.4: plan completo, memoria exacta, exportación y tiempo de sesión."""
 
 import contextlib
+import os
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
 import torch
-from modeling_qwen_moe import PrefixMemory, dispatch_relu2, grouped_backend, grouped_experts_relu2
-from optim import NorMuonV5MoE
+from accelerate_v54 import check_close, compare
+from modeling_qwen_moe import (
+    PrefixMemory, dispatch_relu2, document_offsets, grouped_backend, grouped_experts_relu2, segmented_attention,
+)
+from optim import NorMuonV5MoE, _cautious_update, _touch_lexical_wd
 from test_v53 import small_v53
-from train import TrainingClock, backward_step, main
+from train import TrainingClock, V54_ORIGINAL_FILES, backward_step, main, validate_v54_import
 from transformers import AutoModelForCausalLM
 
 
 class TestV54(unittest.TestCase):
+    def test_acceleration_preserves_recipe_and_import(self):
+        with contextlib.redirect_stdout(None):
+            base = main(["--v54", "--plan"])
+            fast = main(["--v54", "--fast-v54", "--plan"])
+        self.assertNotEqual(base.pop("salida"), fast.pop("salida"))
+        base["codigo"] = V54_ORIGINAL_FILES
+        saved = dict(cfg=base, step=200, export=None)
+        self.assertEqual(validate_v54_import(saved, fast)["paso"], 200)
+        for change in ({"semilla": 102}, {"micro": 5}, {"codigo": {}}, {"top_k": 4}):
+            with self.assertRaises(ValueError):
+                validate_v54_import(dict(saved, cfg=base | change), fast)
+        with self.assertRaises(ValueError):
+            validate_v54_import(dict(saved, step=1500), fast)
+
+    def test_document_offsets_and_attention(self):
+        ids = torch.tensor([[2, 1, 1, 3, 5, 6], [1, 5, 4, 3, 6, 1]])
+        cu = document_offsets(ids, 1)
+        self.assertEqual(cu.dtype, torch.int32)
+        self.assertEqual(cu[:6].tolist(), [0, 1, 2, 6, 11, 12])
+        self.assertTrue((cu[6:] == 12).all())
+        self.assertEqual(document_offsets(torch.ones(2, 1000), 1)[:2001].tolist(), list(range(2001)))
+        # Emular la API localmente y contrastar el empaquetado con la máscara explícita.
+        def attention(q, k, v, cq, ck, mq, mk, window_size, enable_gqa):
+            self.assertTrue(enable_gqa)
+            self.assertIs(cq, ck)
+            self.assertEqual((mq, mk), (6, 6))
+            left, right = window_size
+            self.assertEqual(right, 0)
+            out = []
+            for start, end in zip(cq[:-1], cq[1:]):
+                for i in range(start, end):
+                    begin = start if left < 0 else max(start, i - left)
+                    out.append(v[begin:i+1].mean(0).repeat_interleave(2, 0))
+            return torch.stack(out)
+
+        q = torch.zeros(2, 4, 6, 2)
+        v = torch.arange(48.).reshape(2, 2, 6, 2).requires_grad_()
+        doc = ids.eq(1).cumsum(-1)
+        dist = torch.arange(6)[:, None] - torch.arange(6)
+        api = types.SimpleNamespace(varlen_attn=attention)
+        with patch.dict(sys.modules, {"torch.nn.attention.varlen": api}):
+            for window in (0, 3):
+                got = segmented_attention(q, v, v, cu, window)
+                mask = (doc[:, :, None] == doc[:, None, :]) & (dist >= 0) & (dist < (window or 6))
+                ref = (mask.float() / mask.sum(-1, keepdim=True))[:, None] @ v.repeat_interleave(2, 1)
+                torch.testing.assert_close(got, ref)
+                torch.testing.assert_close(torch.autograd.grad(got.sum(), v)[0], torch.autograd.grad(ref.sum(), v)[0])
+
+    def test_selection_rejects_bad_gradient_and_slow_kernel(self):
+        x = torch.ones(8, requires_grad=True)
+        with self.assertRaises(ValueError):
+            check_close([x], [x * float("nan")])
+        with patch("torch.autocast", return_value=contextlib.nullcontext()), contextlib.redirect_stdout(None):
+            with self.assertRaises(ValueError):
+                compare("probe", lambda: x * 2, lambda: x + x.detach(), (x,), x.detach(), None)
+            with patch("accelerate_v54.milliseconds", side_effect=[10, 11, 10, 7]):
+                for faster in (False, True):
+                    self.assertEqual(compare("probe", lambda: x * 2, lambda: x + x, (x,), x.detach(), None), faster)
+
+    def test_optimizer_scalars(self):
+        grad = torch.randn(4, 16, 8)
+        grad[0] = 0
+        for gain in (0.012, 0.000234):
+            p = torch.randn_like(grad)
+            ref = p.clone()
+            _cautious_update(ref, grad, gain * 0.03, gain)
+            _cautious_update(p.view(-1), grad.view(-1), p.new_tensor(gain * 0.03), p.new_tensor(gain))
+            torch.testing.assert_close(p, ref, rtol=0, atol=0)
+            _touch_lexical_wd(p, grad, p.new_tensor(1.0 - gain))
+            ref[1:].mul_(1.0 - gain)
+            torch.testing.assert_close(p, ref, rtol=0, atol=0)
+
+    @unittest.skipUnless(os.environ.get("TRITON_INTERPRET") == "1", "Activar el intérprete de Triton")
+    def test_ragged_mm_interpreter(self):
+        from ragged_mm import ragged_mm
+
+        torch.manual_seed(101)
+        for k, n in ((512, 176), (176, 512)):
+            counts = [0, 63, 1, 1, 65, 0, 0, 0, 0]
+            x = torch.randn(sum(counts), k, dtype=torch.float16, requires_grad=True)
+            w = torch.randn(len(counts), n, k, dtype=x.dtype, requires_grad=True)
+            ends = torch.tensor(counts).cumsum(0, dtype=torch.int32)
+            y = ragged_mm(x, w.mT, offs=ends)
+            ref = torch.cat([a @ b.mT for a, b in zip(x.split(counts), w, strict=True)])
+            dy = torch.randn_like(y)
+            for a, b in zip((y, *torch.autograd.grad(y, (x, w), dy)),
+                            (ref, *torch.autograd.grad(ref, (x, w), dy)), strict=True):
+                self.assertLess(float((a-b).detach().float().norm() / b.detach().float().norm()), 0.001)
+
     def test_grouped_relu2_promoted_square(self):
         # Reproducir en CPU la promoción de square observada en CUDA con autocast.
         counts = torch.tensor([2, 0, 3])

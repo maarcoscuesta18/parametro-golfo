@@ -509,6 +509,7 @@ class SparseMoE(nn.Module):
         self.num_experts = c.num_experts
         self.top_k = c.top_k
         self.grouped = c.v4
+        self.training_mm = None
         self.relu2 = c.relu2_experts
         self.dual_residual = c.dual_residual
         self.sigmoid_mix = c.v41 or c.v51
@@ -589,7 +590,9 @@ class SparseMoE(nn.Module):
         _, order = (flat.to(torch.int32) if flat.is_cuda else flat).sort()
         tokens = order // self.top_k
         rows = x.index_select(0, tokens)
-        if self.relu2:
+        if self.training and self.training_mm is not None and rows.dtype == torch.bfloat16:
+            y = grouped_experts_relu2(rows, counts, self.w_up, self.w_down, self.training_mm)
+        elif self.relu2:
             y = dispatch_relu2(rows, counts, self.w_up, self.w_down, grouped=self.grouped)
         elif hasattr(self, "shared_gu"):
             shared_gu, shared_down = self.shared_gu, self.shared_down
@@ -621,6 +624,27 @@ class SparseMoE(nn.Module):
             gain = 2 if hasattr(self, "shared_gu") else 1
             routed = routed + gain * self.shared_gate(x).sigmoid() * shared
         return routed.view_as(z)
+
+
+def document_offsets(ids, eos):
+    """Inicio de cada fila o EOS, sin concatenar documentos ni cambiar su orden."""
+    starts = ids.eq(eos)
+    starts[:, 0] = True
+    offsets = starts.flatten().nonzero().flatten().to(torch.int32)
+    # Como en Iberia Marea (#325), los segmentos vacíos estabilizan la forma.
+    # Se redondea hacia arriba y nunca se trunca una fila con muchos EOS.
+    return F.pad(offsets, (0, 1 + (-len(offsets)) % 64), value=ids.numel())
+
+
+def segmented_attention(q, k, v, offsets, window):
+    from torch.nn.attention.varlen import varlen_attn
+
+    b, heads, t, d = q.shape
+    packed = [x.transpose(1, 2).reshape(b * t, x.size(1), d).contiguous() for x in (q, k, v)]
+    # Ambos extremos son inclusivos. 128 posiciones = 127 anteriores y la actual.
+    a = varlen_attn(*packed, offsets, offsets, t, t, window_size=(window - 1, 0),
+                    enable_gqa=heads != k.size(1))
+    return a.view(b, t, heads, d).transpose(1, 2)
 
 
 def document_blocks(doc, window=0):
@@ -693,7 +717,9 @@ class Block(nn.Module):
         q = rotate(self.q_norm(q).to(v.dtype), cos, sin)
         k = rotate(self.k_norm(k).to(v.dtype), cos, sin)
         repeat = self.heads // self.kv_heads
-        if mask is not None and not isinstance(mask, torch.Tensor):
+        if isinstance(mask, tuple):
+            a = segmented_attention(q, k, v, *mask)
+        elif mask is not None and not isinstance(mask, torch.Tensor):
             if torch.compiler.is_compiling():
                 from torch.nn.attention.flex_attention import flex_attention
 
@@ -1168,9 +1194,13 @@ class QwenMiniLM(PreTrainedModel):
         mask = local_mask = None
         if c.v5:
             if self.training and ids.is_cuda:
-                mask = document_blocks(doc)
-                if c.swa_window:
-                    local_mask = document_blocks(doc, c.swa_window)
+                if getattr(self, "segmented_training", False):
+                    offsets = document_offsets(ids, c.eos_token_id)
+                    mask, local_mask = (offsets, 0), (offsets, c.swa_window)
+                else:
+                    mask = document_blocks(doc)
+                    if c.swa_window:
+                        local_mask = document_blocks(doc, c.swa_window)
             else:
                 mask = allowed
                 if c.swa_window:

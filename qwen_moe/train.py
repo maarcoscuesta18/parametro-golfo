@@ -1000,6 +1000,8 @@ def train(
     tmp_dir=None,
     lang_ramp=False,
     deadline=None,
+    fast_v54=False,
+    import_v54=None,
 ):
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
@@ -1014,6 +1016,10 @@ def train(
     if not 1 <= stop <= steps or resume_every < min_resume or not 0 <= gamma < math.inf:
         raise ValueError("--hasta, --resume-every o --router-gamma inválido")
     config = QwenMiniConfig(**(model_cfg or {}))
+    if fast_v54 and not (config.v54 and config.relu2_experts and world == 1 and profile == "v51"):
+        raise ValueError("--fast-v54 requiere V5.4 completa en una GPU")
+    if import_v54 and (not fast_v54 or import_v54.resolve() == out.resolve()):
+        raise ValueError("--import-v54 requiere --fast-v54 y una salida distinta")
     options = dict(batch=batch_size, seed=seed, world=world, **(opt_cfg or {}))
     with torch.device("meta"):
         model = QwenMiniLM(config)
@@ -1050,6 +1056,10 @@ def train(
             arquitectura="qwen-mini-moe-v54" + ("_pilot" if profile == "v51_pilot" else ""),
             longitudes_prefijo=list(model.prefix.lengths) if config.prefix_bits else [],
         )
+    if fast_v54:
+        cfg["codigo"].update({f: digest(Path(__file__).with_name(f))
+                              for f in ("accelerate_v54.py", "ragged_mm.py")})
+        cfg["fast_v54"] = True
     if plan_only:
         cfg.update(salida=str(out), hasta=stop, resume_every=resume_every)
         if int(os.environ.get("RANK", "0")) == 0:
@@ -1062,7 +1072,7 @@ def train(
     try:
         # El coste causal presupone SDPA fusionada. Fallar si solo hay atención densa.
         with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
-            run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir, deadline)
+            run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir, deadline, import_v54)
     finally:
         if world > 1:
             dist.destroy_process_group()
@@ -1103,7 +1113,26 @@ class TrainingClock:
         return False
 
 
-def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir, deadline=None):
+V54_ORIGINAL = "289482c0ae09caa1e926ce1ca95da64e0b9183d4"
+V54_ORIGINAL_FILES = {
+    "modeling_qwen_moe.py": "fb5b231f7c165970351f79c058e4fc95d55303e57251904a9bc889abb64e986a",
+    "train.py": "4672d8b3a873aa6fb2edd25559fc2db3df20d3de968b85af17b8fb2e829a68e2",
+    "optim.py": "bebc00bff63a0c9d0c8aff3e78519cd0349d00d4912615e9c39c161a7ff844e0",
+}
+
+
+def validate_v54_import(saved, cfg):
+    """Única transición admitida, antes del primer corte, sin cambiar la receta."""
+    expected = dict(cfg, codigo=V54_ORIGINAL_FILES)
+    if not expected.pop("fast_v54", False) or saved["cfg"] != expected:
+        raise ValueError("La receta o los hashes no corresponden a V5.4 289482c")
+    if not 0 < saved["step"] < cfg["checkpoints"]["ck_010"] or saved["export"] is not None:
+        raise ValueError("Solo se puede importar una pausa anterior a ck_010")
+    return {"commit": V54_ORIGINAL, "paso": saved["step"]}
+
+
+def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir, deadline=None,
+                 import_v54=None):
     world, steps, batch_size = cfg["gpus"], cfg["pasos"], cfg["lote"]
     rank = dist.get_rank() if world > 1 else 0
     device = torch.device("cuda", local)
@@ -1113,7 +1142,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         mm = grouped_backend(device, config.hidden_size, config.expert_size, relu2=config.relu2_experts) if bf16 else None
         cfg["dispatch"] = "grouped_mm" if mm is not None else "packed"
         if main_rank:
-            print(f"MoE dispatch: {cfg['dispatch']}", flush=True)
+            print(f"MoE base: {cfg['dispatch']}", flush=True)
     cfg.update(
         gpu=torch.cuda.get_device_name(),
         precision="bf16" if bf16 else "fp32",
@@ -1144,13 +1173,33 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         raise FileExistsError("La ejecución ya terminó")
     if not resume.exists() and any(out.glob("ck_[0-9][0-9][0-9]")):
         raise ValueError("Hay checkpoints pero falta resume.pt. Recupera el estado o usa otra salida.")
-    if resume.exists():
-        saved = torch.load(resume, map_location="cpu", weights_only=True)
-        if saved["cfg"] != cfg:
+    importing = import_v54 is not None and not resume.exists()
+    if importing and (import_v54 / "commit.txt").read_text().strip() != V54_ORIGINAL:
+        raise ValueError("Se necesita el estado original de 289482c")
+    source = import_v54 / "resume.pt" if importing else resume
+    saved = torch.load(source, map_location="cpu", weights_only=True) if source.exists() else None
+    if importing:
+        if saved is None:
+            raise FileNotFoundError(source)
+        cfg["origen_v54"] = validate_v54_import(saved, cfg)
+    if cfg.get("fast_v54"):
+        from accelerate_v54 import configure
+
+        previous = None
+        if (out / "receta.json").exists():
+            previous = json.loads((out / "receta.json").read_bytes())["kernels_v54"]
+        if saved and not importing:
+            previous = saved["cfg"]["kernels_v54"]
+            if "origen_v54" in saved["cfg"]:
+                cfg["origen_v54"] = saved["cfg"]["origen_v54"]
+        configure(net, cfg, device, mm, previous)
+    if saved is not None:
+        if not importing and saved["cfg"] != cfg:
             raise ValueError("Reanudación incompatible. Revisa la receta y la revisión del código.")
         net.load_state_dict(saved["model"])
         opt.load_state_dict(saved["opt"])
         start, elapsed, pending = saved["step"], saved["elapsed"], saved["export"]
+        print(f"Reanudando desde paso {start}, {steps-start} pasos pendientes", flush=True)
         if main_rank:
             ema = {k: v.to(device) for k, v in saved["ema"].items() if k != "prefix.slots"}
         del saved
@@ -1164,6 +1213,9 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
     forward = DistributedDataParallel(net, device_ids=[local], broadcast_buffers=False) if world > 1 else net
     if main_rank:
         prepare_output(out, cfg, start)
+        if importing:
+            shutil.copyfile(import_v54 / "log.jsonl", log)
+            trim_log(log, start)
         # Los mapas de formas son enteros constantes. Se exportan intactos junto a la EMA.
         state = net.state_dict()
         floating = [k for k, v in state.items() if v.is_floating_point()]
@@ -1185,6 +1237,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
     t0 = time.monotonic() - elapsed
     window = torch.zeros((), device=device)
     window_start = start
+    window_time = elapsed
     ema_last_step = start
     clock = TrainingClock(deadline, start) if deadline is not None else None
     with log.open("a", buffering=1, encoding="utf-8") if main_rank else contextlib.nullcontext() as stream:
@@ -1199,6 +1252,10 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             z_coef = v5_schedule(net, i, steps, batch_size, aux_cooldown) if config.v5 else None
             lang_w = v51_lang_weights(i, steps, ramp=cfg.get("rampa_idioma", False)) if config.v51 else None
             batch = next(data)
+            sample = logging and cfg.get("fast_v54", False)
+            if sample:
+                marks = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+                marks[0].record()
             losses = backward_step(
                 forward,
                 batch,
@@ -1214,8 +1271,12 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                 start_row=i * batch_size,
                 lang_weights=lang_w,
             )
+            if sample:
+                marks[1].record()
             grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True)
             lr = opt.step(i, steps)
+            if sample:
+                marks[2].record()
             if config.prefix_bits:
                 update_prefix(net, batch, i * batch_size, device)
             gamma = router_rate(step, steps, cfg["router_gamma"], opt.taper, aux_cooldown)
@@ -1241,6 +1302,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                     torch._foreach_lerp_(averages, params, eff_rate)
                     ema_last_step = step
             if logging:
+                if sample:
+                    marks[3].record()
                 peak = torch.tensor(torch.cuda.max_memory_allocated(), device=device)
                 if world > 1:
                     dist.all_reduce(losses)
@@ -1276,12 +1339,19 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                         lr_experts=lr if opt.adam_only else opt.lr_experts * opt.lr_scale(i, steps),
                         router_gamma=gamma,
                         segundos=elapsed,
+                        tokens_s_ventana=round((step - window_start) * batch_size * T / (elapsed - window_time)),
                         vram_gib=peak.item() / 2**30,
                         **stats,
                     )
+                    if sample:
+                        rec["ms_paso_muestreado"] = {
+                            key: round(a.elapsed_time(b), 2)
+                            for key, a, b in zip(("red", "opt", "memoria_ema"), marks[:-1], marks[1:], strict=True)
+                        }
                     print(json.dumps(rec, allow_nan=False), file=stream)
                     del rec["asignaciones_por_capa"]
                     print(json.dumps(rec, allow_nan=False), flush=True)
+                    window_time = elapsed
                 window.zero_()
                 if raw_totals is not None:
                     raw_totals.zero_()
@@ -1421,6 +1491,8 @@ def main(argv=None):
         help="144 expertos, lote 50, doble residuo y prefijos exactos de hasta ocho tokens",
     )
     ap.add_argument("--train-seconds", type=int, help="Tiempo disponible antes de reservar guardado y evaluación")
+    ap.add_argument("--fast-v54", action="store_true", help="Medir y seleccionar kernels V5.4 en GPU")
+    ap.add_argument("--import-v54", type=Path, help="Continuar una pausa de 289482c en una carpeta nueva")
     ap.add_argument("--dual-residual", action="store_true", help="Probar el flujo ortogonal adicional de V5.3")
     ap.add_argument("--no-boundary-prior", action="store_true")
     ap.add_argument("--no-fast-ema", action="store_true")
@@ -1659,6 +1731,8 @@ def main(argv=None):
             variant += "-flatlang"
     if args.pilot_v51:
         variant += "-pilot"
+    if args.fast_v54:
+        variant += "-fast"
     return train(
         args.salida or ROOT / f"resultados/qwen-mini-{variant}-{args.recipe}/s{args.semilla}",
         seed=args.semilla,
@@ -1675,6 +1749,8 @@ def main(argv=None):
         tmp_dir=args.tmp_dir,
         lang_ramp=lang_ramp,
         deadline=time.monotonic() + args.train_seconds if args.train_seconds else None,
+        fast_v54=args.fast_v54,
+        import_v54=args.import_v54,
     )
 
 

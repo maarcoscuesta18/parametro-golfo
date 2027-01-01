@@ -17,9 +17,9 @@ def _compiled_cautious_update():
     return torch.compile(_cautious_update, dynamic=True)
 
 
-def _touch_lexical_wd(param, grad, factor):
+def _touch_lexical_wd(param, grad, multiplier):
     touched = grad.ne(0).any(dim=-1, keepdim=True)
-    param.mul_(torch.where(touched, 1.0 - factor, 1.0))
+    param.mul_(torch.where(touched, multiplier, 1.0))
 
 
 @cache
@@ -444,7 +444,10 @@ class NorMuonV5MoE:
         if self.v51 and self.wd_lexical > 0 and self._lexical_param is not None and self._lexical_param.grad is not None:
             # Decaimiento solo en filas con gradiente no nulo: evita memorizar repeticiones sin borrar n-gramas raros.
             fn = _compiled_touch_lexical_wd() if self._lexical_param.is_cuda else _touch_lexical_wd
-            fn(self._lexical_param, self._lexical_param.grad, self.lr_lexical * scale * self.wd_lexical)
+            multiplier = 1.0 - self.lr_lexical * scale * self.wd_lexical
+            if self._lexical_param.is_cuda:
+                multiplier = self._lexical_param.new_full((), multiplier)
+            fn(self._lexical_param, self._lexical_param.grad, multiplier)
         for group in self.adam.param_groups:
             group["lr"] = group["peak"] * scales[group.get("schedule", "base")]
         self.adam.step()
@@ -548,8 +551,16 @@ class NorMuonV5MoE:
                     update.masked_fill_(~active, 0)
                 wd_lr = self.wd_muon * lr
                 upd_fn = _compiled_cautious_update() if ps[0].is_cuda else _cautious_update
+                # Escalares en dispositivo y vistas planas como en GolfoUltra v8 (#334).
+                # Evitar especializar por tasa y por forma en cada paso o grupo.
+                if ps[0].is_cuda:
+                    wd_lr = ps[0].new_full((), wd_lr)
+                    gain = ps[0].new_full((), gain)
                 for p, delta in zip(ps, update.split(e), strict=True):
-                    upd_fn(p, delta.view_as(p), wd_lr, gain)
+                    if p.is_contiguous() and delta.is_contiguous():
+                        upd_fn(p.view(-1), delta.view(-1), wd_lr, gain)
+                    else:
+                        upd_fn(p, delta.view_as(p), wd_lr, gain)
             elif kind == "ple":
                 update.masked_fill_(unseen, 0)
                 ps[0].view(m, e, n).add_(update.transpose(0, 1), alpha=-gain)
