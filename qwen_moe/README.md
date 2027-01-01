@@ -1,5 +1,9 @@
 # Qwen Mini MoE para Minigolfo
 
+## V5.4 · una ejecución en A100
+
+El [cuaderno de V5.4](../colab_qwen_mini_moe_v54.ipynb) entrena una sola variante y evalúa primero el corte final. La [ficha de V5.4](V54.md) explica el límite de tiempo, la reanudación, los prefijos de seis y ocho tokens y las comprobaciones locales. El objetivo es ≤ 0,920 BPB ponderado. Falta medirlo.
+
 ## V5.3 · memoria calibrada y controles independientes
 
 El [cuaderno de V5.3](../colab_qwen_mini_moe_v53.ipynb) empieza comparando V5.2 y V5.3 con la misma semilla y el mismo prefijo de entrenamiento. Incluye una prueba independiente del segundo flujo residual. La [ficha de V5.3](V53.md) recoge los resultados de CPU, el coste estimado y la interpretación de cada control. Falta medir BPB oficial.
