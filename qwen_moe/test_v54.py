@@ -3,9 +3,10 @@
 import contextlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
-from modeling_qwen_moe import PrefixMemory
+from modeling_qwen_moe import PrefixMemory, dispatch_relu2, grouped_backend, grouped_experts_relu2
 from optim import NorMuonV5MoE
 from test_v53 import small_v53
 from train import TrainingClock, backward_step, main
@@ -13,6 +14,53 @@ from transformers import AutoModelForCausalLM
 
 
 class TestV54(unittest.TestCase):
+    def test_grouped_relu2_promoted_square(self):
+        # Reproducir en CPU la promoción de square observada en CUDA con autocast.
+        counts = torch.tensor([2, 0, 3])
+        x = torch.ones(5, 16, dtype=torch.bfloat16, requires_grad=True)
+        up = torch.full((3, 32, 16), 1 / 16, requires_grad=True)
+        down = torch.full((3, 16, 32), 1 / 32, requires_grad=True)
+
+        def strict_mm(a, b, *, offs):
+            self.assertEqual(a.dtype, torch.bfloat16)
+            self.assertEqual(a.dtype, b.dtype)
+            self.assertEqual(offs.tolist(), [2, 2, 5])
+            return torch.cat([part @ w for part, w in zip(a.split(counts.tolist()), b, strict=True)])
+
+        square = torch.Tensor.square
+        with patch.object(torch.Tensor, "square", lambda t: square(t.float())):
+            y = grouped_experts_relu2(x, counts, up, down, strict_mm)
+        torch.testing.assert_close(y, x)
+        y.float().sum().backward()
+        for weight in (up, down):
+            self.assertFalse(weight.grad[1].any())
+            self.assertTrue(weight.grad[0].any())
+        self.assertTrue(x.grad.isfinite().all())
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False),
+        "Se necesita CUDA con BF16 nativo",
+    )
+    def test_cuda_grouped_relu2_v54(self):
+        # Antes de entrenar en Colab, comprobar las formas reales de un microlote de 25.
+        device = torch.device("cuda", torch.cuda.current_device())
+        mm = grouped_backend(device, 512, 176, relu2=True)
+        self.assertIsNotNone(mm, "El kernel ReLU² agrupado falló con autocast BF16")
+        counts = torch.tensor([0, 1, 125000 - 141 * 868 - 1] + [868] * 141, device=device)
+        x = torch.randn(125000, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
+        up = torch.empty(144, 176, 512, device=device).normal_(std=0.02).requires_grad_()
+        down = torch.empty(144, 512, 176, device=device).normal_(std=0.02).requires_grad_()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y = dispatch_relu2(x, counts, up, down, grouped=True)
+        self.assertEqual(y.dtype, torch.bfloat16)
+        self.assertEqual(y.shape, x.shape)
+        y.float().square().mean().backward()
+        for p in (x, up, down):
+            self.assertTrue(p.grad.isfinite().all())
+        for p in (up, down):
+            self.assertFalse(p.grad[0].any())
+            self.assertTrue(p.grad[1:].any())
+
     def test_plan_and_resume_identity(self):
         with contextlib.redirect_stdout(None):
             full = main(["--v54", "--plan"])

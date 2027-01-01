@@ -431,27 +431,29 @@ def grouped_experts(rows, counts, weights, down, mm):
 def grouped_experts_relu2(rows, counts, up, down, mm):
     offsets = counts.cumsum(0, dtype=torch.int32)
     h = F.relu(mm(rows, up.to(rows.dtype).mT, offs=offsets)).square()
-    return mm(h, down.to(rows.dtype).mT, offs=offsets)
+    # Autocast de CUDA puede promover square a FP32. grouped_mm exige tipos idénticos.
+    return mm(h.to(rows.dtype), down.to(rows.dtype).mT, offs=offsets)
 
 
 @cache
-def grouped_backend(device, width, hidden):
-    """Comprobar una vez el kernel y su backward, incluso con expertos vacíos."""
+def grouped_backend(device, width, hidden, relu2=False):
+    """Probar la activación del modelo y su backward con autocast y un experto vacío."""
     mm = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
     if mm is None or device.type != "cuda" or width % 16 or hidden % 16:
         return None
     with (
         torch.inference_mode(False),
         torch.enable_grad(),
-        torch.autocast("cuda", enabled=False),
+        torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False),
     ):
-        opts = {"device": device, "dtype": torch.bfloat16, "requires_grad": True}
-        x = torch.ones(17, width, **opts)
-        gu = torch.full((3, 2 * hidden, width), 1 / width, **opts)
+        opts = {"device": device, "requires_grad": True}
+        x = torch.ones(17, width, dtype=torch.bfloat16, **opts)
+        gu = torch.full((3, hidden if relu2 else 2 * hidden, width), 1 / width, **opts)
         down = torch.full((3, width, hidden), 1 / hidden, **opts)
         counts = torch.tensor([1, 0, 16], device=device)
         try:
-            result = grouped_experts(x, counts, gu, down, mm)
+            kernel = grouped_experts_relu2 if relu2 else grouped_experts
+            result = kernel(x, counts, gu, down, mm)
             grads = torch.autograd.grad(result.float().sum(), (x, gu, down))
             if not all(g.isfinite().all() for g in grads) or grads[1][1].count_nonzero():
                 return None
@@ -480,7 +482,7 @@ def dispatch_packed(rows, counts, gate_up, down, *, grouped=False):
 def dispatch_relu2(rows, counts, up, down, *, grouped=False):
     """Dos proyecciones ReLU² por experto, 1,5× más ancho por FLOP."""
     if grouped and rows.is_cuda and rows.dtype == torch.bfloat16:
-        mm = grouped_backend(rows.device, rows.size(-1), down.size(-1))
+        mm = grouped_backend(rows.device, rows.size(-1), down.size(-1), relu2=True)
         if mm is not None:
             return grouped_experts_relu2(rows, counts, up, down, mm)
     outputs = []

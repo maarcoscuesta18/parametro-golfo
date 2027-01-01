@@ -1110,7 +1110,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
     main_rank = rank == 0
     bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
     if config.v4:
-        mm = grouped_backend(device, config.hidden_size, config.expert_size) if bf16 else None
+        mm = grouped_backend(device, config.hidden_size, config.expert_size, relu2=config.relu2_experts) if bf16 else None
         cfg["dispatch"] = "grouped_mm" if mm is not None else "packed"
         if main_rank:
             print(f"MoE dispatch: {cfg['dispatch']}", flush=True)
