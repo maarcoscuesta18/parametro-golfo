@@ -128,6 +128,14 @@ V53 = {
     "fast_ema": True,
 }
 
+V54 = {
+    **V53,
+    "v54": True,
+    "num_experts": 144,
+    "expert_size": 176,
+    "dual_residual": True,
+}
+
 # Coeficientes proporcionales a cuota del examen / cuota del corpus (multiplicados por 7).
 ROUTER_WEIGHTS = {"es": 4, "ca": 14, "gl": 14, "eu": 14}
 LANG_IDS = {lang: i for i, lang in enumerate(ROUTER_WEIGHTS)}
@@ -521,6 +529,9 @@ def budget(model, opt, batch=40, micro=None, *, profile="base"):
     if c.calibrated_prefix:
         # Orden adicional, consenso, margen, mezcla y hasta cuatro aciertos anteriores.
         parts["calibracion_prefijos"] = (65536 + 4 * c.vocab_size) * tokens * opt.world
+        if c.v54:
+            # Dos órdenes más, claves dobles, ordenación, consenso y calibración.
+            parts["prefijos_largos"] = 131072 * tokens * opt.world
     if c.dual_residual:
         parts["rotacion_residual"] = (64 * d * layers) * tokens
     if c.boundary_prior:
@@ -988,10 +999,13 @@ def train(
     resume_every=1250,
     tmp_dir=None,
     lang_ramp=False,
+    deadline=None,
 ):
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
     _, steps, cuts = plan(batch_size, world, profile=profile)
+    if deadline is not None and (world != 1 or profile == "v51_pilot" or stop is not None):
+        raise ValueError("El límite de tiempo requiere una ejecución completa en una GPU")
     if profile == "v51_pilot" and (world != 1 or stop is not None):
         raise ValueError("El piloto requiere una GPU y se ejecuta completo sin --hasta")
     micro = microbatch(batch_size, world, micro)
@@ -1031,6 +1045,11 @@ def train(
             fronteras_bpe=config.boundary_prior,
             ema_rapida=config.fast_ema,
         )
+    if config.v54:
+        cfg.update(
+            arquitectura="qwen-mini-moe-v54" + ("_pilot" if profile == "v51_pilot" else ""),
+            longitudes_prefijo=list(model.prefix.lengths) if config.prefix_bits else [],
+        )
     if plan_only:
         cfg.update(salida=str(out), hasta=stop, resume_every=resume_every)
         if int(os.environ.get("RANK", "0")) == 0:
@@ -1043,7 +1062,7 @@ def train(
     try:
         # El coste causal presupone SDPA fusionada. Fallar si solo hay atención densa.
         with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
-            run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir)
+            run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir, deadline)
     finally:
         if world > 1:
             dist.destroy_process_group()
@@ -1059,7 +1078,32 @@ def ema_weight(step, gap, rate, fast):
     return weight if gap == 1 else 1.0 - (1.0 - weight) ** gap
 
 
-def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir):
+class TrainingClock:
+    """Estimar una vez tras el calentamiento. No extrapolar pausas de Drive."""
+
+    def __init__(self, deadline, start):
+        self.deadline = deadline
+        self.start = start
+        self.sample = None
+
+    def pause(self, step, steps, now, checkpoint):
+        if step >= steps:
+            return False
+        if now >= self.deadline:
+            return True
+        if checkpoint:
+            self.sample = None
+        elif step - self.start == 50:
+            self.sample = now
+        elif self.sample is not None and step - self.start == 200:
+            eta = (now - self.sample) * (steps - step) / 150
+            print(f"ETA entrenamiento {eta/3600:.2f} h, disponibles {(self.deadline-now)/3600:.2f} h",
+                  flush=True)
+            return eta > self.deadline - now
+        return False
+
+
+def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp_dir, deadline=None):
     world, steps, batch_size = cfg["gpus"], cfg["pasos"], cfg["lote"]
     rank = dist.get_rank() if world > 1 else 0
     device = torch.device("cuda", local)
@@ -1142,6 +1186,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
     window = torch.zeros((), device=device)
     window_start = start
     ema_last_step = start
+    clock = TrainingClock(deadline, start) if deadline is not None else None
     with log.open("a", buffering=1, encoding="utf-8") if main_rank else contextlib.nullcontext() as stream:
         for i in range(start, stop):
             step = i + 1
@@ -1176,6 +1221,11 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             gamma = router_rate(step, steps, cfg["router_gamma"], opt.taper, aux_cooldown)
             stats = sync_router(net, world, gamma, logging and main_rank)
             window.add_(losses[0])
+            if clock and (step - start) % 25 == 0:
+                torch.cuda.synchronize()
+                if clock.pause(step, steps, time.monotonic(), save):
+                    save = logging = True
+                    stop = step
             if main_rank:
                 ema_rate = cfg["ema_min"]
                 in_tail = config.v51 and step > steps * 9 // 10
@@ -1239,7 +1289,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             if save:
                 if main_rank:
                     name = f"ck_{cuts[step]:03d}" if step in cuts else None
-                    if step == stop and name is None:
+                    if step == stop and name is None and deadline is None:
                         name = f"prueba_{step}"
                     # Primero consolidar el paso. Si se corta la exportación, se reconstruye al volver.
                     save_resume(
@@ -1259,6 +1309,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
                         export(out, name, net, tok, ema)
                 if world > 1:
                     dist.barrier()
+                if deadline is not None and step == stop and step < steps:
+                    raise SystemExit("Tiempo insuficiente. Estado guardado en resume.pt para continuar.")
     if main_rank and stop == steps:
         peak = max(json.loads(line)["vram_gib"] for line in log.read_text(encoding="utf-8").splitlines())
         summary = dict(
@@ -1364,6 +1416,11 @@ def main(argv=None):
         "--v53", dest="profile", action="store_const", const="v53",
         help="Prefijos calibrados, segundo flujo opcional, corrección BPE y arranque rápido de EMA",
     )
+    profiles.add_argument(
+        "--v54", dest="profile", action="store_const", const="v54",
+        help="144 expertos, lote 50, doble residuo y prefijos exactos de hasta ocho tokens",
+    )
+    ap.add_argument("--train-seconds", type=int, help="Tiempo disponible antes de reservar guardado y evaluación")
     ap.add_argument("--dual-residual", action="store_true", help="Probar el flujo ortogonal adicional de V5.3")
     ap.add_argument("--no-boundary-prior", action="store_true")
     ap.add_argument("--no-fast-ema", action="store_true")
@@ -1429,7 +1486,10 @@ def main(argv=None):
     ap.add_argument("--resume-every", type=int)
     ap.add_argument("--tmp-dir", type=Path)
     args = ap.parse_args(argv)
-    v53 = args.profile == "v53"
+    v54 = args.profile == "v54"
+    if args.train_seconds is not None and (not v54 or args.train_seconds <= 0):
+        raise ValueError("--train-seconds requiere --v54 y un número positivo de segundos")
+    v53 = v54 or args.profile == "v53"
     if not v53 and (args.dual_residual or args.no_boundary_prior or args.no_fast_ema or args.legacy_prefix):
         raise ValueError("Los controles de V5.3 requieren --v53")
     if args.no_prefix_memory and args.legacy_prefix:
@@ -1459,7 +1519,7 @@ def main(argv=None):
     ):
         raise ValueError("--lr-decay, --wd-lexical, --pilot-v51 y los controles V5.1 requieren --v51")
     if args.lote is None:
-        args.lote = 60 if use_v7 else 40
+        args.lote = 50 if v54 else 60 if use_v7 else 40
     if args.ns_trunk is None:
         args.ns_trunk = 4 if args.profile == "v51" else 5
     if args.resume_every is None:
@@ -1525,7 +1585,7 @@ def main(argv=None):
             "v4": V4,
             "v41": V4 | {"v41": True},
             "v5": V5,
-            "v51": V53 if v53 else V52 if v52 else V51,
+            "v51": V54 if v54 else V53 if v53 else V52 if v52 else V51,
         }[args.profile],
         "pointer_heads": args.pointer_heads,
         "pointer_dim": args.pointer_dim,
@@ -1539,7 +1599,7 @@ def main(argv=None):
     if v53:
         model_cfg.update(
             calibrated_prefix=not (args.legacy_prefix or args.no_prefix_memory),
-            dual_residual=args.dual_residual,
+            dual_residual=v54 or args.dual_residual,
             boundary_prior=not args.no_boundary_prior,
             fast_ema=not args.no_fast_ema,
         )
@@ -1575,7 +1635,7 @@ def main(argv=None):
         opt_cfg["muon_ple"] = True
     variant = "adamw" if args.adam_only else "v7" if use_v7 else "v6" if args.profile == "v41" else "v5"
     if v52:
-        variant += "-v53" if v53 else "-v52"
+        variant += "-v54" if v54 else "-v53" if v53 else "-v52"
         if v53:
             for flag in ("dual_residual", "no_boundary_prior", "no_fast_ema", "legacy_prefix"):
                 if getattr(args, flag):
@@ -1614,6 +1674,7 @@ def main(argv=None):
         resume_every=args.resume_every,
         tmp_dir=args.tmp_dir,
         lang_ramp=lang_ramp,
+        deadline=time.monotonic() + args.train_seconds if args.train_seconds else None,
     )
 
 

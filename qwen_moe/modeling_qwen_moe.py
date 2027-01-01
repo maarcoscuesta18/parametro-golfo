@@ -37,6 +37,7 @@ class QwenMiniConfig(PretrainedConfig):
                     "v51": False,
                     "v52": False,
                     "v53": False,
+                    "v54": False,
                     "boundary_prior": False,
                     "fast_ema": False,
                     "dual_residual": False,
@@ -91,6 +92,8 @@ class QwenMiniConfig(PretrainedConfig):
             raise ValueError("swa_window debe ser un entero no negativo")
         if (self.boundary_prior or self.fast_ema) and not self.v53:
             raise ValueError("La corrección de fronteras y EMA rápida requieren V5.3")
+        if self.v54 and not self.v53:
+            raise ValueError("V5.4 requiere la base V5.3")
         if self.v53 and not self.v52:
             raise ValueError("V5.3 requiere la base V5.2")
         if self.dual_residual and not (self.v53 and self.relu2_experts):
@@ -775,23 +778,33 @@ def chunked_ce(logits, targets):
 
 
 class PrefixMemory(nn.Module):
-    """Sucesores de contextos exactos de 2 y 4 tokens (también 3 en V5.3) de lotes cerrados.
+    """Sucesores de contextos exactos de lotes cerrados, hasta ocho tokens en V5.4.
 
     Dos particiones por paridad de fila. Entrenando se lee solo la contraria,
     incluso en la segunda vuelta. No se escribe desde forward ni en evaluación.
     """
 
-    def __init__(self, bits, width, eos, calibrated=False):
+    def __init__(self, bits, width, eos, calibrated=False, extended=False):
         super().__init__()
         self.bits, self.eos = bits, eos
         self.calibrated = calibrated
-        self.orders = 3 if calibrated else 2
-        self.stride = self.orders << bits
+        if extended and not calibrated:
+            raise ValueError("Los prefijos largos necesitan calibración")
+        self.extended = extended
+        self.lengths = (2, 3, 4, 6, 8) if extended else (2, 3, 4) if calibrated else (2, 4)
+        self.orders = len(self.lengths)
+        # Cada banco termina con dos tablas para verificar los tokens anteriores
+        # al sufijo de cuatro. Se guardan con los votos, fuera de la EMA.
+        self.extra_offset = 2 << bits
+        self.stride = (self.orders << bits) + (self.extra_offset if extended else 0)
         self.register_buffer("slots", torch.zeros(2 * self.stride, dtype=torch.long))
         self.context = nn.Linear(width, self.orders, bias=False)
         self.score = nn.Sequential(nn.Linear(10 if calibrated else 6, 32, False), nn.SiLU(), nn.Linear(32, 1, False))
 
     def addresses(self, ids):
+        return self._keys(ids)[:3]
+
+    def _keys(self, ids):
         # Código inyectivo de 56 bits. El índice y la etiqueta juntos recuperan
         # todo el código. Una colisión de índice solo puede causar un fallo.
         ids = ids.long()
@@ -800,23 +813,39 @@ class PrefixMemory(nn.Module):
         pair = (c << 14) | d
         triple = (b << 28) | pair
         quad = (a << 42) | triple
-        keys = torch.stack((pair, triple, quad) if self.calibrated else (pair, quad), -1)
-        keys = ((keys ^ (keys >> 27)) * 15485863) & ((1 << 56) - 1)
-        keys = keys ^ (keys >> 25)
         pos = torch.arange(ids.size(1), device=ids.device)
         ok = (c != self.eos) & (d != self.eos) & (pos >= 1)
         ok3 = ok & (b != self.eos) & (pos >= 2)
         ok4 = ok3 & (a != self.eos) & (pos >= 3)
-        valid = torch.stack((ok, ok3, ok4) if self.calibrated else (ok, ok4), -1)
+        keys = (pair, triple, quad) if self.calibrated else (pair, quad)
+        valid = (ok, ok3, ok4) if self.calibrated else (ok, ok4)
+        upper = None
+        if self.extended:
+            # Para un prefijo anterior fijo, XOR y la permutación de 56 bits
+            # conservan el sufijo completo. Verificar también el prefijo evita
+            # aceptar dos frases distintas que produzcan la misma clave.
+            def earlier(x):
+                return F.pad(x, (4, 0))[:, :ids.size(1)]
+
+            six, eight = earlier(pair), earlier(quad)
+            upper = torch.stack((six, eight), -1)
+            # Mezclar antes del XOR para dispersar también repeticiones ABCD ABCD.
+            keys += (quad ^ ((six * 1000003) & ((1 << 56) - 1)),
+                     quad ^ ((eight * 1000003) & ((1 << 56) - 1)))
+            valid += (ok4 & earlier(ok), ok4 & earlier(ok4))
+        keys = torch.stack(keys, -1)
+        keys = ((keys ^ (keys >> 27)) * 15485863) & ((1 << 56) - 1)
+        keys = keys ^ (keys >> 25)
+        valid = torch.stack(valid, -1)
         index = (keys & ((1 << self.bits) - 1)) + (torch.arange(self.orders, device=ids.device) << self.bits)
-        return index, keys >> self.bits, valid
+        return index, keys >> self.bits, valid, upper
 
     @torch.no_grad()
     def observe(self, rows, start):
         """Última observación válida por celda y lote global, en orden de corpus."""
         if not self.training:
             raise RuntimeError("Memoria congelada durante la evaluación")
-        index, tag, valid = self.addresses(rows[:, :-1])
+        index, tag, valid, upper = self._keys(rows[:, :-1])
         parity = (torch.arange(len(rows), device=rows.device) + start) % 2
         index = index + parity[:, None, None] * self.stride
         target = rows[:, 1:, None].long().expand_as(index)
@@ -827,6 +856,13 @@ class PrefixMemory(nn.Module):
         tag, target = tag.flatten()[order], target.flatten()[order]
         old = self.slots[idx]
         hit = (old >> 26) == tag
+        if self.extended:
+            long = order % self.orders >= 3
+            extra = idx[long] + self.extra_offset
+            selected = order[long]
+            prefix = upper.flatten(0, 1)[selected // self.orders, selected % self.orders - 3]
+            hit[long] = hit[long] & (self.slots[extra] == prefix)
+            self.slots[extra] = prefix
         # Voto mayoritario cancelable y nº de lotes, ambos saturados a 63.
         votes = ((old >> 14) & 63) * hit
         seen = ((old >> 20) & 63) * hit
@@ -838,16 +874,19 @@ class PrefixMemory(nn.Module):
         self.slots[idx] = (tag << 26) | ((seen + 1).clamp_max(63) << 20) | (votes << 14) | candidate
 
     def lookup(self, ids, parity=None):
-        idx, tag, valid = self.addresses(ids)
+        idx, tag, valid, upper = self._keys(ids)
         if parity is None:
             banks = torch.arange(2, device=ids.device)
         else:
             banks = (1 - parity.long()).view(-1, 1, 1, 1)
-        stored = self.slots[idx.unsqueeze(-1) + banks * self.stride]
+        addresses = idx.unsqueeze(-1) + banks * self.stride
+        stored = self.slots[addresses]
         votes = ((stored >> 14) & 63).float()
         seen = ((stored >> 20) & 63).float()
         available = seen > 0 if self.calibrated else votes > 0
         hit = valid.unsqueeze(-1) & ((stored >> 26) == tag.unsqueeze(-1)) & available
+        if self.extended:
+            hit[..., 3:, :] &= self.slots[addresses[..., 3:, :] + self.extra_offset] == upper.unsqueeze(-1)
         return stored & 16383, votes, seen, hit
 
     def forward(self, logits, hidden, ids, parity):
@@ -873,9 +912,9 @@ class PrefixMemory(nn.Module):
         # Certeza relativa al máximo de la red. Invariante a desplazar todos los logits.
         best = logits.detach().amax(-1).float()[:, :, None, None]
         relative = ((base - best) * 0.1).clamp_min(-5)
-        order = torch.arange(3, device=ids.device, dtype=torch.float32).view(1, 1, 3, 1)
+        order = torch.arange(self.orders, device=ids.device, dtype=torch.float32).view(1, 1, -1, 1)
         agree = candidate.unsqueeze(3).eq(candidate.unsqueeze(2)) & hit.unsqueeze(2)
-        consensus = (agree.sum(3).float() - 1) * 0.5
+        consensus = (agree.sum(3).float() - 1) / (self.orders - 1)
         # Aciertos de la misma tabla ya revelados en el documento, nunca del objetivo actual.
         prev = (candidate[:, :-1] == ids[:, 1:, None, None]) & hit[:, :-1]
         prev &= ids[:, 1:, None, None] != self.eos
@@ -982,7 +1021,8 @@ class QwenMiniLM(PreTrainedModel):
         self.pointer_mix = nn.Linear(d, c.pointer_heads, False)
         self.gate = nn.Linear(d, 1, False)
         if c.prefix_bits:
-            self.prefix = PrefixMemory(c.prefix_bits, d, c.eos_token_id, c.calibrated_prefix)
+            self.prefix = PrefixMemory(c.prefix_bits, d, c.eos_token_id, c.calibrated_prefix,
+                                       extended=c.v54 and c.calibrated_prefix)
         if c.boundary_prior:
             self.register_buffer("forbidden", torch.zeros(c.vocab_size, (c.vocab_size + 7) // 8, dtype=torch.uint8))
         self.post_init()
